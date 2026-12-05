@@ -278,8 +278,6 @@ impl Keywords for F64Keywords {
 
 #[derive(Debug)]
 pub struct U8Keywords {
-    bzero: f32,
-    bscale: f32,
     _blank: Option<u8>,
 }
 
@@ -289,21 +287,12 @@ impl Keywords for U8Keywords {
     fn new(header: &Header<BinTable>, _: &TileCompressedImage) -> Self {
         let _blank = header.get_parsed::<Self::T>("BLANK").ok();
 
-        let bzero = header.get_parsed::<f32>("BZERO").unwrap_or(0.0);
-        let bscale = header.get_parsed::<f32>("BSCALE").unwrap_or(1.0);
-
-        Self {
-            _blank,
-            bscale,
-            bzero,
-        }
+        Self { _blank }
     }
 }
 
 #[derive(Debug)]
 pub struct I16Keywords {
-    bzero: f32,
-    bscale: f32,
     _blank: Option<i16>,
 }
 
@@ -313,21 +302,12 @@ impl Keywords for I16Keywords {
     fn new(header: &Header<BinTable>, _: &TileCompressedImage) -> Self {
         let _blank = header.get_parsed::<Self::T>("BLANK").ok();
 
-        let bzero = header.get_parsed::<f32>("BZERO").unwrap_or(0.0);
-        let bscale = header.get_parsed::<f32>("BSCALE").unwrap_or(1.0);
-
-        Self {
-            _blank,
-            bscale,
-            bzero,
-        }
+        Self { _blank }
     }
 }
 
 #[derive(Debug)]
 pub struct I32Keywords {
-    bzero: f32,
-    bscale: f32,
     _blank: Option<i32>,
 }
 
@@ -337,14 +317,7 @@ impl Keywords for I32Keywords {
     fn new(header: &Header<BinTable>, _: &TileCompressedImage) -> Self {
         let _blank = header.get_parsed::<Self::T>("BLANK").ok();
 
-        let bzero = header.get_parsed::<f32>("BZERO").unwrap_or(0.0);
-        let bscale = header.get_parsed::<f32>("BSCALE").unwrap_or(1.0);
-
-        Self {
-            _blank,
-            bscale,
-            bzero,
-        }
+        Self { _blank }
     }
 }
 
@@ -363,6 +336,27 @@ mod tests {
     use test_case::test_case;
 
     use crate::{hdu::data::bintable::tile_compressed::pixels::Pixels, Fits, HDU};
+
+    /// 4 x 8 int32 images written by astropy: GZIP_2 with BZERO = 1000 and RICE_1 with
+    /// BSCALE = 0.25 (stored 0..31), and GZIP_2 without scaling (stored 2147483000..).
+    /// The iterator yields the stored integers, as for an uncompressed image.
+    #[test_case(include_bytes!("test_data/gzip_2_i32_bzero.fits"), 0)]
+    #[test_case(include_bytes!("test_data/rice_1_i32_bscale.fits"), 0)]
+    #[test_case(include_bytes!("test_data/gzip_2_i32_large.fits"), 2147483000)]
+    fn test_integers_yield_stored_values(bytes: &[u8], first: i32) {
+        let mut fits = Fits::from_reader(Cursor::new(bytes));
+        let mut values = vec![];
+        while let Some(Ok(hdu)) = fits.next() {
+            if let HDU::XBinaryTable(hdu) = hdu {
+                if let BinaryTableData::TileCompressed(Pixels::I32(it)) = fits.get_data(&hdu) {
+                    values.extend(it);
+                }
+            }
+        }
+        values.sort_unstable();
+        let expected: Vec<_> = (0..32).map(|k| (k as usize, first + k)).collect();
+        assert_eq!(values, expected);
+    }
 
     /*
     #[test]
