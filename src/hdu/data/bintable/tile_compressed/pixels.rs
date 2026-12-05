@@ -12,6 +12,12 @@ use crate::hdu::header::{Bitpix, Header};
 use crate::{TableData, TableRowData};
 use std::io::{Read, Seek, SeekFrom};
 
+/// Iterators over `(image index, value)` of a tile-compressed image.
+///
+/// `U8`, `I16` and `I32` yield the stored integers, as the iterators of an
+/// uncompressed image do: apply `BSCALE` and `BZERO` to get physical values.
+/// `F32` and `F64` yield physical values (quantized floats are restored with
+/// `ZSCALE` and `ZZERO`).
 #[derive(Debug)]
 pub enum Pixels<R> {
     U8(It<R, U8Keywords>),
@@ -280,10 +286,7 @@ where
 
         self.desc.remaining_pixels -= 1;
 
-        let v_f32 = value as f32;
-        let v_scaled = v_f32 * self.desc.keywords.bscale + self.desc.keywords.bzero;
-
-        Some((image_idx, v_scaled as u8))
+        Some((image_idx, value))
     }
 }
 
@@ -418,10 +421,7 @@ where
 
         self.desc.remaining_pixels -= 1;
 
-        let v_f32 = value as f32;
-        let v_scaled = v_f32 * self.desc.keywords.bscale + self.desc.keywords.bzero;
-
-        Some((image_idx, v_scaled as i16))
+        Some((image_idx, value))
     }
 }
 
@@ -568,10 +568,7 @@ where
 
         self.desc.remaining_pixels -= 1;
 
-        let v_f32 = value as f32;
-        let v_scaled = v_f32 * self.desc.keywords.bscale + self.desc.keywords.bzero;
-
-        Some((image_idx, v_scaled as i32))
+        Some((image_idx, value))
     }
 }
 
