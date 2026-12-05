@@ -47,6 +47,8 @@ where
     pub row_it: TableRowData<R>,
     /// A buffer for storing uncompressed data from GZIP1, GZIP2 or RICE
     buf: Vec<u8>,
+    /// Number of bytes per pixel in `buf`
+    bytepix: usize,
 
     /// Current tile pointer
     desc: TileDesc<K>,
@@ -120,11 +122,7 @@ where
         // Some tiles found on the border of the image can be smaller
         let n_elems_max = z_tilen.iter().product::<usize>();
 
-        // FIXME
-        // A little precision. The gzdecoder from flate2 seems to unzip data in a stream of u32 i.e. even if the type of data
-        // to uncompress is byte or short, the result will be cast in a u32. I thus allocate for gzip compression, a buffer of
-        // n_elems_max * size_in_bytes of u32.
-        // It seems to be the same for RICE, so the latter rice decompression code is called on i32
+        // A decompressed tile holds at most 4 bytes per pixel (see `decompress_tile`)
         let num_bytes_max_tile = n_elems_max * std::mem::size_of::<u32>();
 
         let buf = vec![0_u8; num_bytes_max_tile];
@@ -135,6 +133,7 @@ where
         data.read_the_heap(false);
         Self {
             buf,
+            bytepix: 4,
             row_it: data.row_iter(),
 
             desc,
@@ -151,6 +150,81 @@ where
                 .into_boxed_slice(),
             z_cmp_type: *z_cmp_type,
         }
+    }
+
+    /// Integer value of the pixel `idx` of the decompressed tile.
+    fn tile_value(&self, idx: usize) -> i32 {
+        let (buf, bytepix) = (&self.buf, self.bytepix);
+        let mut be = [0_u8; 4];
+        match self.z_cmp_type {
+            // Big-endian values
+            ZCmpType::Gzip1 => be[..bytepix].copy_from_slice(&buf[idx * bytepix..][..bytepix]),
+            // GZIP_2 shuffles the bytes: the most significant byte of every pixel first, and so on
+            ZCmpType::Gzip2 => {
+                let n_pixels = self.desc.n_pixels as usize;
+                for (k, b) in be[..bytepix].iter_mut().enumerate() {
+                    *b = buf[k * n_pixels + idx];
+                }
+            }
+            // The RICE decoder writes native-endian values
+            ZCmpType::Rice { .. } => {
+                let b = &buf[idx * bytepix..];
+                return match bytepix {
+                    1 => b[0] as i32,
+                    2 => i16::from_ne_bytes([b[0], b[1]]) as i32,
+                    _ => i32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
+                };
+            }
+            // Not supported compression/bitpix results in parsing the binary table as normal and thus this part is not reachable
+            _ => unreachable!(),
+        }
+        match bytepix {
+            // 8-bit FITS integers are unsigned
+            1 => be[0] as i32,
+            2 => i16::from_be_bytes([be[0], be[1]]) as i32,
+            _ => i32::from_be_bytes(be),
+        }
+    }
+}
+
+/// Decompress a tile of `num_pixels` pixels from `reader` into `buf` and return the number of
+/// bytes per pixel.
+fn decompress_tile<R: Read>(
+    reader: &mut R,
+    z_cmp_type: ZCmpType,
+    buf: &mut Vec<u8>,
+    num_pixels: usize,
+) -> Result<usize, Error> {
+    match z_cmp_type {
+        ZCmpType::Gzip1 | ZCmpType::Gzip2 => {
+            // As CFITSIO does, infer the number of bytes per pixel from the decompressed size:
+            // tiles of 8- and 16-bit images hold 1 or 2 bytes per pixel (as CFITSIO and astropy
+            // write them) or 4 bytes (as older writers did).
+            buf.clear();
+            GzDecoder::new(reader)
+                .take(4 * num_pixels as u64 + 1)
+                .read_to_end(buf)?;
+            match buf.len().checked_div(num_pixels) {
+                Some(bytepix @ (1 | 2 | 4)) if bytepix * num_pixels == buf.len() => Ok(bytepix),
+                _ => Err(Error::StaticError(
+                    "GZIP tile size is not 1, 2 or 4 bytes per pixel",
+                )),
+            }
+        }
+        ZCmpType::Rice { blocksize, bytepix } => {
+            let (nblock, nx) = (blocksize as i32, num_pixels as i32);
+            buf.resize(num_pixels * bytepix as usize, 0);
+            match bytepix {
+                1 => RICEDecoder::<_, u8>::new(reader, nblock, nx).read_exact(buf)?,
+                2 => RICEDecoder::<_, i16>::new(reader, nblock, nx).read_exact(buf)?,
+                4 => RICEDecoder::<_, i32>::new(reader, nblock, nx).read_exact(buf)?,
+                _ => return Err(Error::StaticError("RICE BYTEPIX must be 1, 2 or 4")),
+            }
+            Ok(bytepix as usize)
+        }
+        // Other compression not supported, when parsing the bintable extension keywords
+        // we ensured that z_image is `None` for other compressions than GZIP or RICE
+        _ => unreachable!(),
     }
 }
 
@@ -206,33 +280,20 @@ where
                 + byte_offset as i64;
             self.jump_to_location(
                 |s| {
-                    let It { buf, row_it, .. } = s;
-
-                    let reader = row_it.get_reader();
-
-                    match s.z_cmp_type {
-                        // For GZIP2, the byte shuffling is done in the next method
-                        ZCmpType::Gzip1 | ZCmpType::Gzip2 => {
-                            let tile_bytes = num_pixels as usize * std::mem::size_of::<u32>();
-                            buf.resize(tile_bytes, 0);
-                            let mut gz = GzDecoder::new(reader);
-                            gz.read_exact(&mut buf[..])?;
-                        }
-                        // FIXME support bytepix
-                        ZCmpType::Rice { blocksize, .. } => {
-                            let tile_bytes = num_pixels as usize * std::mem::size_of::<u32>();
-                            buf.resize(tile_bytes, 0);
-                            let mut rice = RICEDecoder::<_, i32>::new(
-                                reader,
-                                blocksize as i32,
-                                num_pixels as i32,
-                            );
-                            rice.read_exact(&mut buf[..])?;
-                        }
-                        // Other compression not supported, when parsing the bintable extension keywords
-                        // we ensured that z_image is `None` for other compressions than GZIP or RICE
-                        _ => unreachable!(),
-                    }
+                    let It {
+                        buf,
+                        row_it,
+                        z_cmp_type,
+                        bytepix,
+                        ..
+                    } = s;
+                    // For GZIP2, the byte shuffling is undone in the next method
+                    *bytepix = decompress_tile(
+                        row_it.get_reader(),
+                        *z_cmp_type,
+                        buf,
+                        num_pixels as usize,
+                    )?;
 
                     Ok(())
                 },
@@ -244,21 +305,7 @@ where
         // There is remaining pixels inside our buffer, we simply return the current one
         let idx = (self.desc.n_pixels - self.desc.remaining_pixels) as usize;
 
-        let value = match self.z_cmp_type {
-            ZCmpType::Gzip1 | ZCmpType::Gzip2 => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                let off = 4 * idx;
-                // read from BigEndian, i.e. the most significant byte is at first and the least one is at last position
-                self.buf[off + 3]
-            }
-            ZCmpType::Rice { .. } => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                let off = 4 * idx;
-                self.buf[off]
-            }
-            // Not supported compression/bitpix results in parsing the binary table as normal and thus this part is not reachable
-            _ => unreachable!(),
-        };
+        let value = self.tile_value(idx) as u8;
         // Current pixel position inside the tile
         let mut local_idx = idx;
 
@@ -337,33 +384,20 @@ where
                 + byte_offset as i64;
             self.jump_to_location(
                 |s| {
-                    let It { buf, row_it, .. } = s;
-
-                    let reader = row_it.get_reader();
-
-                    match s.z_cmp_type {
-                        // For GZIP2, the byte shuffling is done in the next method
-                        ZCmpType::Gzip1 | ZCmpType::Gzip2 => {
-                            let tile_bytes = num_pixels as usize * std::mem::size_of::<u32>();
-                            buf.resize(tile_bytes, 0);
-                            let mut gz = GzDecoder::new(reader);
-                            gz.read_exact(&mut buf[..])?;
-                        }
-                        // FIXME support bytepix
-                        ZCmpType::Rice { blocksize, .. } => {
-                            let tile_bytes = num_pixels as usize * std::mem::size_of::<u32>();
-                            buf.resize(tile_bytes, 0);
-                            let mut rice = RICEDecoder::<_, i32>::new(
-                                reader,
-                                blocksize as i32,
-                                num_pixels as i32,
-                            );
-                            rice.read_exact(&mut buf[..])?;
-                        }
-                        // Other compression not supported, when parsing the bintable extension keywords
-                        // we ensured that z_image is `None` for other compressions than GZIP or RICE
-                        _ => unreachable!(),
-                    }
+                    let It {
+                        buf,
+                        row_it,
+                        z_cmp_type,
+                        bytepix,
+                        ..
+                    } = s;
+                    // For GZIP2, the byte shuffling is undone in the next method
+                    *bytepix = decompress_tile(
+                        row_it.get_reader(),
+                        *z_cmp_type,
+                        buf,
+                        num_pixels as usize,
+                    )?;
 
                     Ok(())
                 },
@@ -375,28 +409,7 @@ where
         // There is remaining pixels inside our buffer, we simply return the current one
         let idx = (self.desc.n_pixels - self.desc.remaining_pixels) as usize;
 
-        let value = match self.z_cmp_type {
-            ZCmpType::Gzip1 => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                // read from BigEndian, i.e. the most significant byte is at first and the least one is at last position
-                let off = 4 * idx;
-                (self.buf[off + 3] as i16) | ((self.buf[off + 2] as i16) << 8)
-            }
-            ZCmpType::Gzip2 => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                // read from BigEndian, i.e. the most significant byte is at first and the least one is at last position
-                let num_bytes = self.buf.len();
-                let step_msb = num_bytes / 4;
-                (self.buf[3 * step_msb + idx] as i16) | ((self.buf[2 * step_msb + idx] as i16) << 8)
-            }
-            ZCmpType::Rice { .. } => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                let off = 4 * idx;
-                (self.buf[off] as i16) | ((self.buf[off + 1] as i16) << 8)
-            }
-            // Not supported compression/bitpix results in parsing the binary table as normal and thus this part is not reachable
-            _ => unreachable!(),
-        };
+        let value = self.tile_value(idx) as i16;
         // Current pixel position inside the tile
         let mut local_idx = idx;
 
@@ -475,33 +488,20 @@ where
                 + byte_offset as i64;
             self.jump_to_location(
                 |s| {
-                    let It { buf, row_it, .. } = s;
-
-                    let reader = row_it.get_reader();
-
-                    match s.z_cmp_type {
-                        // For GZIP2, the byte shuffling is done in the next method
-                        ZCmpType::Gzip1 | ZCmpType::Gzip2 => {
-                            let tile_bytes = num_pixels as usize * std::mem::size_of::<u32>();
-                            buf.resize(tile_bytes, 0);
-                            let mut gz = GzDecoder::new(reader);
-                            gz.read_exact(&mut buf[..])?;
-                        }
-                        // FIXME support bytepix
-                        ZCmpType::Rice { blocksize, .. } => {
-                            let tile_bytes = num_pixels as usize * std::mem::size_of::<u32>();
-                            buf.resize(tile_bytes, 0);
-                            let mut rice = RICEDecoder::<_, i32>::new(
-                                reader,
-                                blocksize as i32,
-                                num_pixels as i32,
-                            );
-                            rice.read_exact(&mut buf[..])?;
-                        }
-                        // Other compression not supported, when parsing the bintable extension keywords
-                        // we ensured that z_image is `None` for other compressions than GZIP or RICE
-                        _ => unreachable!(),
-                    }
+                    let It {
+                        buf,
+                        row_it,
+                        z_cmp_type,
+                        bytepix,
+                        ..
+                    } = s;
+                    // For GZIP2, the byte shuffling is undone in the next method
+                    *bytepix = decompress_tile(
+                        row_it.get_reader(),
+                        *z_cmp_type,
+                        buf,
+                        num_pixels as usize,
+                    )?;
 
                     Ok(())
                 },
@@ -513,40 +513,7 @@ where
         // There is remaining pixels inside our buffer, we simply return the current one
         let idx = (self.desc.n_pixels - self.desc.remaining_pixels) as usize;
 
-        let value = match self.z_cmp_type {
-            ZCmpType::Gzip1 => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                let off = 4 * idx;
-                i32::from_be_bytes([
-                    self.buf[off],
-                    self.buf[off + 1],
-                    self.buf[off + 2],
-                    self.buf[off + 3],
-                ])
-            }
-            ZCmpType::Gzip2 => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                // read from BigEndian, i.e. the most significant byte is at first and the least one is at last position
-                let num_bytes = self.buf.len();
-                let step_msb = num_bytes / 4;
-                ((self.buf[idx] as i32) << 24)
-                    | ((self.buf[idx + step_msb] as i32) << 16)
-                    | ((self.buf[idx + 2 * step_msb] as i32) << 8)
-                    | (self.buf[idx + 3 * step_msb] as i32)
-            }
-            ZCmpType::Rice { .. } => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                let off = 4 * idx;
-                i32::from_ne_bytes([
-                    self.buf[off],
-                    self.buf[off + 1],
-                    self.buf[off + 2],
-                    self.buf[off + 3],
-                ])
-            }
-            // Not supported compression/bitpix results in parsing the binary table as normal and thus this part is not reachable
-            _ => unreachable!(),
-        };
+        let value = self.tile_value(idx);
         // Current pixel position inside the tile
         let mut local_idx = idx;
 
@@ -678,33 +645,20 @@ where
                 + byte_offset as i64;
             self.jump_to_location(
                 |s| {
-                    let It { buf, row_it, .. } = s;
-
-                    let reader = row_it.get_reader();
-
-                    match s.z_cmp_type {
-                        // For GZIP2, the byte shuffling is done in the next method
-                        ZCmpType::Gzip1 | ZCmpType::Gzip2 => {
-                            let tile_bytes = num_pixels as usize * std::mem::size_of::<u32>();
-                            buf.resize(tile_bytes, 0);
-                            let mut gz = GzDecoder::new(reader);
-                            gz.read_exact(&mut buf[..])?;
-                        }
-                        // FIXME support bytepix
-                        ZCmpType::Rice { blocksize, .. } => {
-                            let tile_bytes = num_pixels as usize * std::mem::size_of::<u32>();
-                            buf.resize(tile_bytes, 0);
-                            let mut rice = RICEDecoder::<_, i32>::new(
-                                reader,
-                                blocksize as i32,
-                                num_pixels as i32,
-                            );
-                            rice.read_exact(&mut buf[..])?;
-                        }
-                        // Other compression not supported, when parsing the bintable extension keywords
-                        // we ensured that z_image is `None` for other compressions than GZIP or RICE
-                        _ => unreachable!(),
-                    }
+                    let It {
+                        buf,
+                        row_it,
+                        z_cmp_type,
+                        bytepix,
+                        ..
+                    } = s;
+                    // For GZIP2, the byte shuffling is undone in the next method
+                    *bytepix = decompress_tile(
+                        row_it.get_reader(),
+                        *z_cmp_type,
+                        buf,
+                        num_pixels as usize,
+                    )?;
 
                     Ok(())
                 },
@@ -716,47 +670,7 @@ where
         // There is remaining pixels inside our buffer, we simply return the current one
         let idx = (self.desc.n_pixels - self.desc.remaining_pixels) as usize;
 
-        let value = match self.z_cmp_type {
-            // 32-bit floating point
-            ZCmpType::Gzip1 => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                let off = 4 * idx;
-                let value = i32::from_be_bytes([
-                    self.buf[off],
-                    self.buf[off + 1],
-                    self.buf[off + 2],
-                    self.buf[off + 3],
-                ]);
-                self.desc.keywords.unquantize(value)
-            }
-            ZCmpType::Gzip2 => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                // read from BigEndian, i.e. the most significant byte is at first and the least one is at last position
-                let num_bytes = self.buf.len();
-                let step_msb = num_bytes / 4;
-                let bits = ((self.buf[idx] as u32) << 24)
-                    | ((self.buf[idx + step_msb] as u32) << 16)
-                    | ((self.buf[idx + 2 * step_msb] as u32) << 8)
-                    | (self.buf[idx + 3 * step_msb] as u32);
-
-                self.desc.keywords.unquantize(bits as i32)
-            }
-            // 32-bit floating point
-            ZCmpType::Rice { .. } => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                let off = 4 * idx;
-                let value = i32::from_ne_bytes([
-                    self.buf[off],
-                    self.buf[off + 1],
-                    self.buf[off + 2],
-                    self.buf[off + 3],
-                ]);
-
-                self.desc.keywords.unquantize(value)
-            }
-            // Not supported compression/bitpix results in parsing the binary table as normal and thus this part is not reachable
-            _ => unreachable!(),
-        };
+        let value = self.desc.keywords.unquantize(self.tile_value(idx));
         // Current pixel position inside the tile
         let mut local_idx = idx;
 
@@ -885,33 +799,20 @@ where
                 + byte_offset as i64;
             self.jump_to_location(
                 |s| {
-                    let It { buf, row_it, .. } = s;
-
-                    let reader = row_it.get_reader();
-
-                    match s.z_cmp_type {
-                        // For GZIP2, the byte shuffling is done in the next method
-                        ZCmpType::Gzip1 | ZCmpType::Gzip2 => {
-                            let tile_bytes = num_pixels as usize * std::mem::size_of::<u32>();
-                            buf.resize(tile_bytes, 0);
-                            let mut gz = GzDecoder::new(reader);
-                            gz.read_exact(&mut buf[..])?;
-                        }
-                        // FIXME support bytepix
-                        ZCmpType::Rice { blocksize, .. } => {
-                            let tile_bytes = num_pixels as usize * std::mem::size_of::<u32>();
-                            buf.resize(tile_bytes, 0);
-                            let mut rice = RICEDecoder::<_, i32>::new(
-                                reader,
-                                blocksize as i32,
-                                num_pixels as i32,
-                            );
-                            rice.read_exact(&mut buf[..])?;
-                        }
-                        // Other compression not supported, when parsing the bintable extension keywords
-                        // we ensured that z_image is `None` for other compressions than GZIP or RICE
-                        _ => unreachable!(),
-                    }
+                    let It {
+                        buf,
+                        row_it,
+                        z_cmp_type,
+                        bytepix,
+                        ..
+                    } = s;
+                    // For GZIP2, the byte shuffling is undone in the next method
+                    *bytepix = decompress_tile(
+                        row_it.get_reader(),
+                        *z_cmp_type,
+                        buf,
+                        num_pixels as usize,
+                    )?;
 
                     Ok(())
                 },
@@ -923,47 +824,7 @@ where
         // There is remaining pixels inside our buffer, we simply return the current one
         let idx = (self.desc.n_pixels - self.desc.remaining_pixels) as usize;
 
-        let value = match self.z_cmp_type {
-            // 32-bit floating point
-            ZCmpType::Gzip1 => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                let off = 4 * idx;
-                let value = i32::from_be_bytes([
-                    self.buf[off],
-                    self.buf[off + 1],
-                    self.buf[off + 2],
-                    self.buf[off + 3],
-                ]);
-                self.desc.keywords.unquantize(value)
-            }
-            ZCmpType::Gzip2 => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                // read from BigEndian, i.e. the most significant byte is at first and the least one is at last position
-                let num_bytes = self.buf.len();
-                let step_msb = num_bytes / 4;
-                let value = ((self.buf[idx] as i32) << 24)
-                    | ((self.buf[idx + step_msb] as i32) << 16)
-                    | ((self.buf[idx + 2 * step_msb] as i32) << 8)
-                    | (self.buf[idx + 3 * step_msb] as i32);
-
-                self.desc.keywords.unquantize(value)
-            }
-            // 32-bit floating point
-            ZCmpType::Rice { .. } => {
-                // We need to get the byte index in the buffer storing u32, i.e. 4 bytes per elements
-                let off = 4 * idx;
-                let value = i32::from_ne_bytes([
-                    self.buf[off],
-                    self.buf[off + 1],
-                    self.buf[off + 2],
-                    self.buf[off + 3],
-                ]);
-
-                self.desc.keywords.unquantize(value)
-            }
-            // Not supported compression/bitpix results in parsing the binary table as normal and thus this part is not reachable
-            _ => unreachable!(),
-        };
+        let value = self.desc.keywords.unquantize(self.tile_value(idx));
         // Current pixel position inside the tile
         let mut local_idx = idx;
 
@@ -1002,9 +863,10 @@ where
         let old_pos = SeekFrom::Start(self.get_reader().stream_position()?);
 
         self.get_reader().seek(pos)?;
-        f(self)?;
+        // Go back also when `f` fails, so that the next HDU can still be read
+        let res = f(self);
         let _ = self.get_reader().seek(old_pos)?;
 
-        Ok(())
+        res
     }
 }

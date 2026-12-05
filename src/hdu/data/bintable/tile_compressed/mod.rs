@@ -620,4 +620,67 @@ mod tests {
             }
         }
     }
+
+    /// 8 x 16 images written by astropy with tiles of 3 rows (the last tile has 2 rows):
+    /// uint8 2 * k and int16 257 * k - 16000 for k = 0..127, as GZIP_1, GZIP_2 and RICE_1
+    /// (BYTEPIX 1 and 2), and the int16 image in 4-byte GZIP_1 tiles, as older writers stored it:
+    ///
+    /// ```python
+    /// k = np.arange(128).reshape(8, 16)
+    /// for img, name in [((2 * k).astype(np.uint8), "u8"), ((257 * k - 16000).astype(np.int16), "i16")]:
+    ///     for ctype in ["GZIP_1", "GZIP_2", "RICE_1"]:
+    ///         hdu = fits.CompImageHDU(img, compression_type=ctype, tile_shape=(3, 16))
+    ///         fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(f"{ctype.lower()}_{name}.fits")
+    /// # gzip_1_i16_4byte.fits: the int16 image as int32 GZIP_1, then ZBITPIX set to 16
+    /// ```
+    #[test_case(include_bytes!("test_data/gzip_1_u8.fits"))]
+    #[test_case(include_bytes!("test_data/gzip_2_u8.fits"))]
+    #[test_case(include_bytes!("test_data/rice_1_u8.fits"))]
+    #[test_case(include_bytes!("test_data/gzip_1_i16.fits"))]
+    #[test_case(include_bytes!("test_data/gzip_2_i16.fits"))]
+    #[test_case(include_bytes!("test_data/rice_1_i16.fits"))]
+    #[test_case(include_bytes!("test_data/gzip_1_i16_4byte.fits"))]
+    fn test_8_and_16_bit_integers(bytes: &[u8]) {
+        let mut fits = Fits::from_reader(Cursor::new(bytes));
+        let mut values = vec![];
+        while let Some(Ok(hdu)) = fits.next() {
+            if let HDU::XBinaryTable(hdu) = hdu {
+                match fits.get_data(&hdu) {
+                    BinaryTableData::TileCompressed(Pixels::U8(it)) => {
+                        values.extend(it.map(|(i, v)| (i, 2 * i as i32, v as i32)))
+                    }
+                    BinaryTableData::TileCompressed(Pixels::I16(it)) => {
+                        values.extend(it.map(|(i, v)| (i, 257 * i as i32 - 16000, v as i32)))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        values.sort_unstable();
+        assert!(values.iter().map(|v| v.0).eq(0..128));
+        for (i, expected, value) in values {
+            assert_eq!(value, expected, "pixel {i}");
+        }
+    }
+
+    /// A tile that cannot be decompressed ends the pixel iterator and leaves the reader where the
+    /// next HDU can be read (here ZTILE2 is changed from 3 to 4, so the first tile is too short).
+    #[test]
+    fn test_tile_error_keeps_reader_position() {
+        let mut bytes = include_bytes!("test_data/gzip_1_i16.fits").to_vec();
+        let card = b"ZTILE2  =                    3";
+        let pos = bytes.windows(card.len()).position(|w| w == card).unwrap();
+        bytes[pos + card.len() - 1] = b'4';
+
+        let mut fits = Fits::from_reader(Cursor::new(&bytes[..]));
+        let mut n_pixels = None;
+        while let Some(Ok(hdu)) = fits.next() {
+            if let HDU::XBinaryTable(hdu) = hdu {
+                if let BinaryTableData::TileCompressed(Pixels::I16(it)) = fits.get_data(&hdu) {
+                    n_pixels = Some(it.count());
+                }
+            }
+        }
+        assert_eq!(n_pixels, Some(0));
+    }
 }
