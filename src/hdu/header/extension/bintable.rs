@@ -225,12 +225,11 @@ impl Xtension for BinTable {
                 "GZIP_1" => Some(ZCmpType::Gzip1),
                 "GZIP_2" => Some(ZCmpType::Gzip2),
                 "RICE_1" | "RICE_ONE" => {
-                    // Retrieve the block size
-                    let blocksize = values
-                        .iter()
-                        .find_map(|(zname, val)| {
+                    // Retrieve the value of the ZVALn whose ZNAMEn is `name`
+                    let zval = |name: &str| {
+                        values.iter().find_map(|(zname, val)| {
                             if let Value::String { value, .. } = val {
-                                if value == "BLOCKSIZE" && zname.starts_with("ZNAME") {
+                                if value == name && zname.starts_with("ZNAME") {
                                     let zval = zname.replace("NAME", "VAL");
 
                                     values.get_parsed(&zval).ok()
@@ -241,11 +240,10 @@ impl Xtension for BinTable {
                                 None
                             }
                         })
-                        // Default value: 32
-                        .unwrap_or(32);
-
-                    // FIXME: implement RICE parsing for BYTEPIX != 4
-                    let bytepix = 4;
+                    };
+                    // Default values: 32 and 4
+                    let blocksize = zval("BLOCKSIZE").unwrap_or(32);
+                    let bytepix = zval("BYTEPIX").unwrap_or(4);
 
                     Some(ZCmpType::Rice { blocksize, bytepix })
                 }
