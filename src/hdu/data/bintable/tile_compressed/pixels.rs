@@ -1,10 +1,10 @@
 use flate2::read::GzDecoder;
 
 use super::super::DataValue;
-use super::dithering::RAND_VALUES;
 use super::rice::RICEDecoder;
 use super::{
-    F32Keywords, F64Keywords, I16Keywords, I32Keywords, Keywords, Quantiz, TileDesc, U8Keywords,
+    DitherSequence, F32Keywords, F64Keywords, I16Keywords, I32Keywords, Keywords, Quantiz,
+    TileDesc, U8Keywords,
 };
 use crate::error::Error;
 use crate::hdu::header::extension::bintable::{BinTable, TileCompressedImage, ZCmpType};
@@ -628,11 +628,10 @@ where
                 ..
             } = &mut self.desc;
 
-            if let Some(Quantiz::SubtractiveDither1 { i1 } | Quantiz::SubtractiveDither2 { i1 }) =
+            if let Some(Quantiz::SubtractiveDither1(seq) | Quantiz::SubtractiveDither2(seq)) =
                 quantiz.as_mut()
             {
-                let i0 = (row_idx - 1 + ((*z_dither_0) as usize)) % 10000;
-                *i1 = (RAND_VALUES[i0] * 500.0).floor() as usize;
+                *seq = DitherSequence::start(row_idx, *z_dither_0);
             }
 
             *scale = if let Some(z_scale_idx) = z_scale_idx {
@@ -835,11 +834,10 @@ where
                 ..
             } = &mut self.desc;
 
-            if let Some(Quantiz::SubtractiveDither1 { i1 } | Quantiz::SubtractiveDither2 { i1 }) =
+            if let Some(Quantiz::SubtractiveDither1(seq) | Quantiz::SubtractiveDither2(seq)) =
                 quantiz.as_mut()
             {
-                let i0 = (row_idx - 1 + ((*z_dither_0) as usize)) % 10000;
-                *i1 = (RAND_VALUES[i0] * 500.0).floor() as usize;
+                *seq = DitherSequence::start(row_idx, *z_dither_0);
             }
 
             *scale = if let Some(z_scale_idx) = z_scale_idx {

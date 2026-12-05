@@ -92,6 +92,12 @@ impl F64Keywords {
         // map the NaN if value corresponds to BLANK
         if let Some(z_blank) = self.z_blank {
             if z_blank == value {
+                // Blank pixels use up a random value too.
+                if let Some(Quantiz::SubtractiveDither1(seq) | Quantiz::SubtractiveDither2(seq)) =
+                    &mut self.quantiz
+                {
+                    seq.next();
+                }
                 return f32::NAN;
             }
         }
@@ -99,24 +105,17 @@ impl F64Keywords {
         if let Some(q) = &mut self.quantiz {
             let value = match q {
                 Quantiz::NoDither => value as f32,
-                Quantiz::SubtractiveDither1 { i1 } => {
-                    let ri = RAND_VALUES[*i1];
-                    // increment i1 for the next pixel
-                    *i1 = (*i1 + 1) % N_RANDOM;
+                Quantiz::SubtractiveDither1(seq) => {
+                    let ri = seq.next();
 
                     (value as f32) - ri + 0.5
                 }
-                Quantiz::SubtractiveDither2 { i1 } => {
+                Quantiz::SubtractiveDither2(seq) => {
+                    let ri = seq.next();
                     // FIXME: i32::MIN is -2147483648 !
                     if value == -2147483647 {
-                        *i1 = (*i1 + 1) % N_RANDOM;
-
                         0.0
                     } else {
-                        let ri = RAND_VALUES[*i1];
-                        // increment i1 for the next pixel
-                        *i1 = (*i1 + 1) % N_RANDOM;
-
                         (value as f32) - ri + 0.5
                     }
                 }
@@ -135,6 +134,12 @@ impl F32Keywords {
         // map the NaN if value corresponds to BLANK
         if let Some(z_blank) = self.z_blank {
             if z_blank == value {
+                // Blank pixels use up a random value too.
+                if let Some(Quantiz::SubtractiveDither1(seq) | Quantiz::SubtractiveDither2(seq)) =
+                    &mut self.quantiz
+                {
+                    seq.next();
+                }
                 return f32::NAN;
             }
         }
@@ -142,24 +147,17 @@ impl F32Keywords {
         if let Some(q) = &mut self.quantiz {
             let value = match q {
                 Quantiz::NoDither => value as f32,
-                Quantiz::SubtractiveDither1 { i1 } => {
-                    let ri = RAND_VALUES[*i1];
-                    // increment i1 for the next pixel
-                    *i1 = (*i1 + 1) % N_RANDOM;
+                Quantiz::SubtractiveDither1(seq) => {
+                    let ri = seq.next();
 
                     (value as f32) - ri + 0.5
                 }
-                Quantiz::SubtractiveDither2 { i1 } => {
+                Quantiz::SubtractiveDither2(seq) => {
+                    let ri = seq.next();
                     // FIXME: i32::MIN is -2147483648 !
                     if value == -2147483647 {
-                        *i1 = (*i1 + 1) % N_RANDOM;
-
                         0.0
                     } else {
-                        let ri = RAND_VALUES[*i1];
-                        // increment i1 for the next pixel
-                        *i1 = (*i1 + 1) % N_RANDOM;
-
                         (value as f32) - ri + 0.5
                     }
                 }
@@ -206,8 +204,12 @@ impl Keywords for F32Keywords {
             match z_quantiz {
                 // Default is NO_DITHER when ZQUANTIZ keyword is not found
                 Some(ZQuantiz::NoDither) | None => Some(Quantiz::NoDither),
-                Some(ZQuantiz::SubtractiveDither1) => Some(Quantiz::SubtractiveDither1 { i1: 0 }),
-                Some(ZQuantiz::SubtractiveDither2) => Some(Quantiz::SubtractiveDither2 { i1: 0 }),
+                Some(ZQuantiz::SubtractiveDither1) => {
+                    Some(Quantiz::SubtractiveDither1(DitherSequence::default()))
+                }
+                Some(ZQuantiz::SubtractiveDither2) => {
+                    Some(Quantiz::SubtractiveDither2(DitherSequence::default()))
+                }
             }
         };
 
@@ -258,8 +260,12 @@ impl Keywords for F64Keywords {
             match z_quantiz {
                 // Default is NO_DITHER when ZQUANTIZ keyword is not found
                 Some(ZQuantiz::NoDither) | None => Some(Quantiz::NoDither),
-                Some(ZQuantiz::SubtractiveDither1) => Some(Quantiz::SubtractiveDither1 { i1: 0 }),
-                Some(ZQuantiz::SubtractiveDither2) => Some(Quantiz::SubtractiveDither2 { i1: 0 }),
+                Some(ZQuantiz::SubtractiveDither1) => {
+                    Some(Quantiz::SubtractiveDither1(DitherSequence::default()))
+                }
+                Some(ZQuantiz::SubtractiveDither2) => {
+                    Some(Quantiz::SubtractiveDither2(DitherSequence::default()))
+                }
             }
         };
 
@@ -351,8 +357,44 @@ impl Keywords for I32Keywords {
 #[derive(Debug)]
 enum Quantiz {
     NoDither,
-    SubtractiveDither1 { i1: usize },
-    SubtractiveDither2 { i1: usize },
+    SubtractiveDither1(DitherSequence),
+    SubtractiveDither2(DitherSequence),
+}
+
+/// Position in the random sequence of the tiled image convention, stepped as
+/// CFITSIO's `unquantize_*` routines do.
+#[derive(Debug, Clone, Copy, Default)]
+struct DitherSequence {
+    /// Index of the seed value
+    i0: usize,
+    /// Index of the next random value
+    i1: usize,
+}
+
+impl DitherSequence {
+    /// Start the sequence of the tile in row `row_idx` (1-based) for `z_dither_0`.
+    /// Invalid `z_dither_0` values (outside 1 to 10000) give some start index
+    /// rather than a panic.
+    fn start(row_idx: usize, z_dither_0: i64) -> Self {
+        let i0 = (row_idx as i64)
+            .saturating_add(z_dither_0)
+            .saturating_sub(2)
+            .rem_euclid(N_RANDOM as i64) as usize;
+        let i1 = (RAND_VALUES[i0] * 500.0).floor() as usize;
+        Self { i0, i1 }
+    }
+
+    /// Return the next random value and advance; after the last value move
+    /// to the next seed.
+    fn next(&mut self) -> f32 {
+        let r = RAND_VALUES[self.i1];
+        self.i1 += 1;
+        if self.i1 == N_RANDOM {
+            self.i0 = (self.i0 + 1) % N_RANDOM;
+            self.i1 = (RAND_VALUES[self.i0] * 500.0).floor() as usize;
+        }
+        r
+    }
 }
 
 #[cfg(test)]
@@ -363,6 +405,354 @@ mod tests {
     use test_case::test_case;
 
     use crate::{hdu::data::bintable::tile_compressed::pixels::Pixels, Fits, HDU};
+
+    /// RICE_1 tile with blank pixels (ZBLANK = -2147483647 next to small values), written
+    /// by astropy: undoing the differencing wraps around, as in CFITSIO, and must not
+    /// panic with overflow checks on.
+    #[test]
+    fn test_rice_differences_wrap_around() {
+        let bytes = include_bytes!("test_data/rice_f32_dither1_tile128.fits");
+        let mut fits = Fits::from_reader(Cursor::new(&bytes[..]));
+        let mut n = 0;
+        let mut blank = vec![];
+        while let Some(Ok(hdu)) = fits.next() {
+            if let HDU::XBinaryTable(hdu) = hdu {
+                if let BinaryTableData::TileCompressed(Pixels::F32(it)) = fits.get_data(&hdu) {
+                    for (k, v) in it {
+                        n += 1;
+                        if v.is_nan() {
+                            blank.push(k);
+                        }
+                    }
+                }
+            }
+        }
+        blank.sort_unstable();
+        assert_eq!(n, 128 * 128);
+        assert_eq!(blank, vec![5, 4000, 9700, 12000]);
+    }
+
+    /// One 128 x 128 tile (more pixels than the 10000 random values left after the
+    /// seed's start index, so the sequence must move to the next seed) with blank
+    /// pixels, written by astropy; expected values are astropy's at selected pixels.
+    #[test]
+    fn test_subtractive_dither_1_large_tile_and_blanks() {
+        let bytes = include_bytes!("test_data/rice_f32_dither1_tile128.fits");
+        let expected: &[(usize, f64)] = &[
+            (0, 99.67268371582031),
+            (1, 95.2547378540039),
+            (2, 96.25101470947266),
+            (3, 89.85065460205078),
+            (4, 110.24799346923828),
+            (5, f64::NAN),
+            (6, 98.24339294433594),
+            (7, 104.0035629272461),
+            (8, 102.93968200683594),
+            (9, 98.022705078125),
+            (10, 106.82434844970703),
+            (11, 99.31156921386719),
+            (12, 96.93541717529297),
+            (13, 95.04527282714844),
+            (14, 104.26871490478516),
+            (15, 99.03182220458984),
+            (4000, f64::NAN),
+            (9600, 91.11419677734375),
+            (9601, 96.0602798461914),
+            (9602, 95.57225036621094),
+            (9603, 115.07238006591797),
+            (9604, 99.20735168457031),
+            (9605, 99.71796417236328),
+            (9606, 98.10514831542969),
+            (9607, 104.85488891601562),
+            (9608, 98.68338775634766),
+            (9609, 104.94007110595703),
+            (9610, 102.99720764160156),
+            (9611, 103.38304901123047),
+            (9612, 100.97745513916016),
+            (9613, 99.88288879394531),
+            (9614, 99.62345886230469),
+            (9615, 105.52628326416016),
+            (9616, 103.34382629394531),
+            (9617, 95.9173355102539),
+            (9618, 101.63264465332031),
+            (9619, 94.81236267089844),
+            (9620, 94.91960144042969),
+            (9621, 98.35814666748047),
+            (9622, 99.93350219726562),
+            (9623, 102.82015228271484),
+            (9624, 101.06887817382812),
+            (9625, 95.17864227294922),
+            (9626, 105.7933120727539),
+            (9627, 101.2710952758789),
+            (9628, 94.1167984008789),
+            (9629, 105.40768432617188),
+            (9630, 102.27529907226562),
+            (9631, 102.08006286621094),
+            (9632, 96.66204071044922),
+            (9633, 104.37808227539062),
+            (9634, 103.5447769165039),
+            (9635, 113.29525756835938),
+            (9636, 109.87644958496094),
+            (9637, 98.07647705078125),
+            (9638, 98.72303009033203),
+            (9639, 102.10832977294922),
+            (9640, 95.9925765991211),
+            (9641, 97.59654235839844),
+            (9642, 100.52059936523438),
+            (9643, 98.2023696899414),
+            (9644, 98.53472137451172),
+            (9645, 113.88957977294922),
+            (9646, 107.69510650634766),
+            (9647, 99.52034759521484),
+            (9648, 106.99663543701172),
+            (9649, 100.7357406616211),
+            (9650, 101.21986389160156),
+            (9651, 100.39518737792969),
+            (9652, 106.51251983642578),
+            (9653, 101.68460845947266),
+            (9654, 96.01439666748047),
+            (9655, 107.44451141357422),
+            (9656, 95.32159423828125),
+            (9657, 94.81730651855469),
+            (9658, 93.8016357421875),
+            (9659, 106.14913940429688),
+            (9660, 94.9735336303711),
+            (9661, 97.86804962158203),
+            (9662, 99.45966339111328),
+            (9663, 88.25653076171875),
+            (9664, 104.14215087890625),
+            (9665, 99.32171630859375),
+            (9666, 103.91024017333984),
+            (9667, 100.50958251953125),
+            (9668, 96.40572357177734),
+            (9669, 98.2303695678711),
+            (9670, 98.22822570800781),
+            (9671, 101.91836547851562),
+            (9672, 89.78245544433594),
+            (9673, 103.97640991210938),
+            (9674, 97.47657775878906),
+            (9675, 106.37921905517578),
+            (9676, 86.46224975585938),
+            (9677, 94.01376342773438),
+            (9678, 98.26860046386719),
+            (9679, 101.55656433105469),
+            (9680, 104.65040588378906),
+            (9681, 106.21929168701172),
+            (9682, 94.56987762451172),
+            (9683, 103.14701843261719),
+            (9684, 98.67584228515625),
+            (9685, 92.02777862548828),
+            (9686, 92.44540405273438),
+            (9687, 94.02749633789062),
+            (9688, 101.13894653320312),
+            (9689, 98.35399627685547),
+            (9690, 109.44476318359375),
+            (9691, 98.11972045898438),
+            (9692, 102.03914642333984),
+            (9693, 92.86154174804688),
+            (9694, 95.33819580078125),
+            (9695, 106.31532287597656),
+            (9696, 102.90264892578125),
+            (9697, 99.96803283691406),
+            (9698, 103.41529846191406),
+            (9699, 87.93438720703125),
+            (9700, f64::NAN),
+            (9701, 104.739990234375),
+            (9702, 100.37042999267578),
+            (9703, 101.68119049072266),
+            (9704, 102.96916198730469),
+            (9705, 97.86119842529297),
+            (9706, 103.32173156738281),
+            (9707, 96.27865600585938),
+            (9708, 98.46443176269531),
+            (9709, 102.16608428955078),
+            (9710, 100.24320220947266),
+            (9711, 99.43193054199219),
+            (9712, 92.84024810791016),
+            (9713, 99.2271499633789),
+            (9714, 105.37217712402344),
+            (9715, 100.23231506347656),
+            (9716, 104.77009582519531),
+            (9717, 95.81369018554688),
+            (9718, 99.18360900878906),
+            (9719, 102.10191345214844),
+            (9720, 102.04466247558594),
+            (9721, 106.25040435791016),
+            (9722, 97.11139678955078),
+            (9723, 99.09437561035156),
+            (9724, 99.03604888916016),
+            (9725, 100.01363372802734),
+            (9726, 96.70507049560547),
+            (9727, 104.10248565673828),
+            (9728, 95.31990051269531),
+            (9729, 101.14505767822266),
+            (9730, 101.85358428955078),
+            (9731, 101.2292251586914),
+            (9732, 104.06912994384766),
+            (9733, 99.69096374511719),
+            (9734, 95.26570129394531),
+            (9735, 102.02182006835938),
+            (9736, 98.96936798095703),
+            (9737, 99.2929916381836),
+            (9738, 91.97552490234375),
+            (9739, 96.39066314697266),
+            (9740, 97.82077026367188),
+            (9741, 102.7335433959961),
+            (9742, 92.53634643554688),
+            (9743, 100.97341918945312),
+            (9744, 106.47191619873047),
+            (9745, 93.22699737548828),
+            (9746, 97.29181671142578),
+            (9747, 98.47479248046875),
+            (9748, 97.94609832763672),
+            (9749, 97.99968719482422),
+            (9750, 96.64155578613281),
+            (9751, 102.14692687988281),
+            (9752, 90.52735900878906),
+            (9753, 105.032470703125),
+            (9754, 99.85514068603516),
+            (9755, 108.96269226074219),
+            (9756, 93.70941162109375),
+            (9757, 97.40216064453125),
+            (9758, 104.50834655761719),
+            (9759, 112.29183959960938),
+            (12000, f64::NAN),
+            (16368, 104.65507507324219),
+            (16369, 105.42806243896484),
+            (16370, 102.83922576904297),
+            (16371, 94.52171325683594),
+            (16372, 96.52579498291016),
+            (16373, 94.19978332519531),
+            (16374, 102.57173156738281),
+            (16375, 98.68065643310547),
+            (16376, 98.66036224365234),
+            (16377, 94.51727294921875),
+            (16378, 101.09561157226562),
+            (16379, 103.48828125),
+            (16380, 105.37934112548828),
+            (16381, 91.68470764160156),
+            (16382, 104.9977035522461),
+            (16383, 100.36307525634766),
+        ];
+        let mut fits = Fits::from_reader(Cursor::new(&bytes[..]));
+        let mut got = vec![0.0_f64; 128 * 128];
+        while let Some(Ok(hdu)) = fits.next() {
+            if let HDU::XBinaryTable(hdu) = hdu {
+                if let BinaryTableData::TileCompressed(Pixels::F32(it)) = fits.get_data(&hdu) {
+                    for (k, v) in it {
+                        got[k] = v as f64;
+                    }
+                }
+            }
+        }
+        for &(k, e) in expected {
+            let g = got[k];
+            if e.is_nan() {
+                assert!(g.is_nan(), "pixel {}: {} is not NaN", k, g);
+            } else {
+                assert!((g - e).abs() < 1e-4, "pixel {}: {} != {}", k, g, e);
+            }
+        }
+    }
+
+    /// ZDITHER0 values outside the valid range 1 to 10000 must not panic.
+    #[test]
+    fn test_dither_sequence_invalid_zdither0() {
+        let seq = super::DitherSequence::start(1, 1);
+        assert_eq!(seq.i0, 0);
+        for z in [0, -5, i64::MIN, i64::MAX] {
+            let mut seq = super::DitherSequence::start(1, z);
+            assert!(seq.i0 < super::N_RANDOM);
+            seq.next();
+        }
+    }
+
+    /// RICE_1 + SUBTRACTIVE_DITHER_1 with ZDITHER0 = 17, one tile per row, written by
+    /// astropy; the expected pixels are what astropy (CFITSIO's algorithm) decodes.
+    #[test]
+    fn test_subtractive_dither_1_seed() {
+        let bytes = include_bytes!("test_data/rice_f32_dither1.fits");
+        let expected: [f64; 64] = [
+            101.80638122558594,
+            104.05672454833984,
+            101.50224304199219,
+            93.4447250366211,
+            104.50840759277344,
+            102.1218032836914,
+            97.2742691040039,
+            103.07234954833984,
+            101.65626525878906,
+            101.65972137451172,
+            100.23953247070312,
+            102.6552963256836,
+            96.2770004272461,
+            99.19253540039062,
+            97.36933135986328,
+            103.07093811035156,
+            100.82521057128906,
+            99.07962799072266,
+            96.33934783935547,
+            98.24386596679688,
+            100.46733093261719,
+            98.84149932861328,
+            106.55209350585938,
+            105.82272338867188,
+            86.10029602050781,
+            90.46937561035156,
+            99.8892593383789,
+            98.23343658447266,
+            100.7097396850586,
+            100.47987365722656,
+            111.308837890625,
+            94.44696044921875,
+            98.6216812133789,
+            109.9437026977539,
+            103.4891128540039,
+            103.55318450927734,
+            97.62886810302734,
+            91.93013000488281,
+            100.5664291381836,
+            100.76722717285156,
+            94.13801574707031,
+            96.35528564453125,
+            99.45612335205078,
+            95.0075454711914,
+            99.19428253173828,
+            100.33955383300781,
+            99.88478088378906,
+            97.55081939697266,
+            102.99677276611328,
+            104.54816436767578,
+            101.46593475341797,
+            95.89204406738281,
+            103.86332702636719,
+            97.66507720947266,
+            104.12580871582031,
+            94.80846405029297,
+            104.38273620605469,
+            99.85880279541016,
+            93.79743194580078,
+            98.56415557861328,
+            100.29505920410156,
+            101.26229095458984,
+            95.0516586303711,
+            94.7912368774414,
+        ];
+        let mut fits = Fits::from_reader(Cursor::new(&bytes[..]));
+        let mut got = vec![f64::NAN; 64];
+        while let Some(Ok(hdu)) = fits.next() {
+            if let HDU::XBinaryTable(hdu) = hdu {
+                if let BinaryTableData::TileCompressed(Pixels::F32(it)) = fits.get_data(&hdu) {
+                    for (k, v) in it {
+                        got[k] = v as f64;
+                    }
+                }
+            }
+        }
+        for (k, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!((g - e).abs() < 1e-4, "pixel {}: {} != {}", k, g, e);
+        }
+    }
 
     /*
     #[test]
