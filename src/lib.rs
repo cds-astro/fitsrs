@@ -589,4 +589,81 @@ mod tests {
             }
         }
     }
+
+    /// A binary table with a 13X, a 16X, an L and a J column, three rows.
+    fn bintable_with_bit_and_logical_columns() -> Vec<u8> {
+        fn block(cards: &[&str]) -> Vec<u8> {
+            let mut s: String = cards.iter().map(|c| format!("{c:<80}")).collect();
+            s += &" ".repeat(2880 - s.len());
+            s.into_bytes()
+        }
+        let mut bytes = block(&[
+            "SIMPLE  =                    T",
+            "BITPIX  =                    8",
+            "NAXIS   =                    0",
+            "EXTEND  =                    T",
+            "END",
+        ]);
+        bytes.extend(block(&[
+            "XTENSION= 'BINTABLE'",
+            "BITPIX  =                    8",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    9",
+            "NAXIS2  =                    3",
+            "PCOUNT  =                    0",
+            "GCOUNT  =                    1",
+            "TFIELDS =                    4",
+            "TTYPE1  = 'B13     '",
+            "TFORM1  = '13X     '",
+            "TTYPE2  = 'B16     '",
+            "TFORM2  = '16X     '",
+            "TTYPE3  = 'FLAG    '",
+            "TFORM3  = 'L       '",
+            "TTYPE4  = 'N       '",
+            "TFORM4  = 'J       '",
+            "END",
+        ]));
+        let mut data = Vec::new();
+        for (r, flag) in [(1u8, b'T'), (2, b'F'), (3, 0)] {
+            data.extend([r, 0xF0 | r, 0x10 * r, r, flag]);
+            data.extend((100 * r as i32).to_be_bytes());
+        }
+        data.resize(2880, 0);
+        bytes.extend(data);
+        bytes
+    }
+
+    #[test]
+    fn test_bintable_bit_and_logical_columns() {
+        use crate::DataValue;
+
+        let mut hdu_list = Fits::from_reader(Cursor::new(bintable_with_bit_and_logical_columns()));
+        let mut rows = Vec::new();
+        while let Some(Ok(hdu)) = hdu_list.next() {
+            if let HDU::XBinaryTable(hdu) = hdu {
+                for row in hdu_list.get_data(&hdu).row_iter() {
+                    let mut bytes = Vec::new();
+                    let mut flag = None;
+                    let mut n = None;
+                    for v in row.iter() {
+                        match v {
+                            DataValue::Bit { byte, .. } => bytes.push(*byte),
+                            DataValue::Logical { value, .. } => flag = Some(*value),
+                            DataValue::Integer { value, .. } => n = Some(*value),
+                            other => panic!("unexpected value {:?}", other),
+                        }
+                    }
+                    rows.push((bytes, flag, n));
+                }
+            }
+        }
+        assert_eq!(
+            rows,
+            vec![
+                (vec![1, 0xF1, 0x10, 1], Some(true), Some(100)),
+                (vec![2, 0xF2, 0x20, 2], Some(false), Some(200)),
+                (vec![3, 0xF3, 0x30, 3], Some(false), Some(300)),
+            ]
+        );
+    }
 }

@@ -484,7 +484,7 @@ where
 
                 let value = match ty {
                     VariableArrayTy::L => {
-                        let value = self.reader.read_u8().ok()? != 0;
+                        let value = self.reader.read_u8().ok()? == b'T';
                         *num_bytes_to_read -= L::BYTES_SIZE as u64;
                         DataValue::Logical {
                             value,
@@ -623,8 +623,9 @@ where
                                 self.seek_to_next_col().ok()?;
                             }
 
+                            // FITS logicals are 'T', 'F' or 0 (undefined).
                             Some(DataValue::Logical {
-                                value: byte != 0,
+                                value: byte == b'T',
                                 column: ColumnId::Index(col_idx),
                                 idx,
                             }) // Determine the count idx inside the field
@@ -634,8 +635,9 @@ where
                             let byte = self.reader.read_u8().ok()?;
                             self.byte_offset += X::BYTES_SIZE;
 
+                            // An `rX` field holds ceil(r / 8) bytes.
                             self.item_idx += 1;
-                            if self.item_idx == (*repeat_count / 8) + 1 {
+                            if self.item_idx == repeat_count.div_ceil(8) {
                                 self.seek_to_next_col().ok()?;
                             }
 

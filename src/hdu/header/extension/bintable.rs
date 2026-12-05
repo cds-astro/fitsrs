@@ -523,12 +523,12 @@ impl Xtension for BinTable {
                 ))?
         };
 
-        let num_bits_per_row = tforms
+        // Each field occupies whole bytes: an `rX` field takes ceil(r / 8) bytes.
+        let num_bytes_per_row = tforms
             .iter()
-            .map(|tform| tform.num_bits_field() as u64)
+            .map(|tform| tform.num_bytes_field() as u64)
             .sum::<u64>();
 
-        let num_bytes_per_row = num_bits_per_row >> 3;
         if num_bytes_per_row != naxis1 {
             return Err(Error::StaticError("BinTable NAXIS1 and TFORMS does not give the same amount of bytes the table should have per row."));
         }
