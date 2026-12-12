@@ -364,6 +364,32 @@ mod tests {
 
     use crate::{hdu::data::bintable::tile_compressed::pixels::Pixels, Fits, HDU};
 
+    /// RICE_1 tile with blank pixels (ZBLANK = -2147483647 next to small values), written
+    /// by astropy: undoing the differencing wraps around, as in CFITSIO, and must not
+    /// panic with overflow checks on.
+    #[test]
+    fn test_rice_differences_wrap_around() {
+        let bytes = include_bytes!("test_data/rice_f32_dither1_tile128.fits");
+        let mut fits = Fits::from_reader(Cursor::new(&bytes[..]));
+        let mut n = 0;
+        let mut blank = vec![];
+        while let Some(Ok(hdu)) = fits.next() {
+            if let HDU::XBinaryTable(hdu) = hdu {
+                if let BinaryTableData::TileCompressed(Pixels::F32(it)) = fits.get_data(&hdu) {
+                    for (k, v) in it {
+                        n += 1;
+                        if v.is_nan() {
+                            blank.push(k);
+                        }
+                    }
+                }
+            }
+        }
+        blank.sort_unstable();
+        assert_eq!(n, 128 * 128);
+        assert_eq!(blank, vec![5, 4000, 9700, 12000]);
+    }
+
     /*
     #[test]
     fn test_tile_size_from_row_idx() {
