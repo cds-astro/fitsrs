@@ -117,7 +117,7 @@ impl F64Keywords {
                 Quantiz::SubtractiveDither2(seq) => {
                     let ri = seq.next() as f64;
                     if value == ZERO_VALUE {
-                        0.0
+                        return 0.0;
                     } else {
                         (value as f64) - ri + 0.5
                     }
@@ -158,7 +158,7 @@ impl F32Keywords {
                 Quantiz::SubtractiveDither2(seq) => {
                     let ri = seq.next() as f64;
                     if value == ZERO_VALUE {
-                        0.0
+                        return 0.0;
                     } else {
                         (value as f64) - ri + 0.5
                     }
@@ -726,6 +726,109 @@ mod tests {
         }
         for (k, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
             assert!((g - e).abs() < 1e-4, "pixel {}: {} != {}", k, g, e);
+        }
+    }
+
+    /// RICE_1 + SUBTRACTIVE_DITHER_2 with ZDITHER0 = 17, ZSCALE = 0.01 and one tile per
+    /// row, written by astropy from an image with four pixels that are exactly zero.
+    /// Those decode to exactly 0.0, without `ZSCALE` and `ZZERO`, and the others to what
+    /// astropy decodes:
+    ///
+    /// ```python
+    /// rng = np.random.default_rng(42)
+    /// img = (100.0 + 5.0 * rng.standard_normal((8, 8))).astype(np.float32)
+    /// for y, x in [(0, 0), (2, 5), (4, 3), (7, 7)]:
+    ///     img[y, x] = 0.0
+    /// hdu = fits.CompImageHDU(img, compression_type="RICE_1", tile_shape=(1, 8),
+    ///                         quantize_level=-0.01, quantize_method=2, dither_seed=17)
+    /// fits.HDUList([fits.PrimaryHDU(), hdu]).writeto("rice_f32_dither2_zeros.fits")
+    /// ```
+    #[test]
+    fn test_subtractive_dither_2_zeros() {
+        let bytes = include_bytes!("test_data/rice_f32_dither2_zeros.fits");
+        let expected: [f64; 64] = [
+            0.0,
+            94.80220794677734,
+            103.75421142578125,
+            104.70130157470703,
+            90.24246215820312,
+            93.48828125,
+            100.63823699951172,
+            98.41986083984375,
+            99.91394805908203,
+            95.73320770263672,
+            104.39634704589844,
+            103.88806915283203,
+            100.33174896240234,
+            105.63174438476562,
+            102.33918762207031,
+            95.70470428466797,
+            101.83993530273438,
+            95.20899200439453,
+            104.39682006835938,
+            99.7474365234375,
+            99.08037567138672,
+            0.0,
+            106.10867309570312,
+            99.23060607910156,
+            97.86288452148438,
+            98.23600006103516,
+            102.66007995605469,
+            101.82703399658203,
+            102.0657958984375,
+            102.15345001220703,
+            110.70970916748047,
+            97.97088623046875,
+            97.4339599609375,
+            95.93085479736328,
+            103.07923126220703,
+            0.0,
+            99.43059539794922,
+            95.79769897460938,
+            95.87630462646484,
+            103.25784301757812,
+            103.72016906738281,
+            102.72024536132812,
+            96.66800689697266,
+            101.16284942626953,
+            100.58805084228516,
+            101.09423828125,
+            104.35285186767578,
+            101.12228393554688,
+            103.39688110351562,
+            100.33820343017578,
+            101.447021484375,
+            103.15287017822266,
+            92.7122573852539,
+            98.4012680053711,
+            97.65225219726562,
+            96.80168914794922,
+            98.62047576904297,
+            107.47235870361328,
+            95.66834259033203,
+            104.84383392333984,
+            91.58290100097656,
+            98.32386016845703,
+            100.80952453613281,
+            0.0,
+        ];
+        let mut fits = Fits::from_reader(Cursor::new(&bytes[..]));
+        let mut got = vec![f64::NAN; 64];
+        while let Some(Ok(hdu)) = fits.next() {
+            if let HDU::XBinaryTable(hdu) = hdu {
+                if let BinaryTableData::TileCompressed(Pixels::F32(it)) = fits.get_data(&hdu) {
+                    for (k, v) in it {
+                        got[k] = v as f64;
+                    }
+                }
+            }
+        }
+        for (k, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+            if e == 0.0 {
+                assert_eq!(g.to_bits(), 0.0_f64.to_bits(), "pixel {k}: {g} is not 0.0");
+            } else {
+                assert!((g - e).abs() < 1e-4, "pixel {}: {} != {}", k, g, e);
+            }
         }
     }
 
