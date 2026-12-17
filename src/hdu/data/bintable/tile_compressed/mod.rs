@@ -38,6 +38,10 @@ where
     }
 }
 
+/// Quantized value that `SUBTRACTIVE_DITHER_2` stores for pixels that are exactly
+/// zero; it decodes to `0.0` without de-quantization (`ZERO_VALUE` in CFITSIO).
+const ZERO_VALUE: i32 = -2147483646;
+
 #[derive(Debug)]
 pub struct F32Keywords {
     /// Idx column storing z_scale values for each tile
@@ -51,9 +55,9 @@ pub struct F32Keywords {
     z_dither_0: i64,
 
     /// Current value of ZSCALE field (floating point case)
-    scale: f32,
+    scale: f64,
     /// Current value of ZZERO field (floating point case)
-    zero: f32,
+    zero: f64,
     /// Current value of ZBLANK (floating point case)
     /// Stores the integer value that evaluates to a floating point NAN
     z_blank: Option<i32>,
@@ -75,9 +79,9 @@ pub struct F64Keywords {
     z_dither_0: i64,
 
     /// Current value of ZSCALE field (floating point case)
-    scale: f32,
+    scale: f64,
     /// Current value of ZZERO field (floating point case)
-    zero: f32,
+    zero: f64,
     /// Current value of ZBLANK (floating point case)
     /// Stores the integer value that evaluates to a floating point NAN
     z_blank: Option<i32>,
@@ -104,24 +108,23 @@ impl F64Keywords {
 
         if let Some(q) = &mut self.quantiz {
             let value = match q {
-                Quantiz::NoDither => value as f32,
+                Quantiz::NoDither => value as f64,
                 Quantiz::SubtractiveDither1(seq) => {
-                    let ri = seq.next();
+                    let ri = seq.next() as f64;
 
-                    (value as f32) - ri + 0.5
+                    (value as f64) - ri + 0.5
                 }
                 Quantiz::SubtractiveDither2(seq) => {
-                    let ri = seq.next();
-                    // FIXME: i32::MIN is -2147483648 !
-                    if value == -2147483647 {
+                    let ri = seq.next() as f64;
+                    if value == ZERO_VALUE {
                         0.0
                     } else {
-                        (value as f32) - ri + 0.5
+                        (value as f64) - ri + 0.5
                     }
                 }
             };
 
-            value * self.scale + self.zero
+            value.mul_add(self.scale, self.zero) as f32
         } else {
             f32::from_bits(value as u32)
         }
@@ -146,24 +149,23 @@ impl F32Keywords {
 
         if let Some(q) = &mut self.quantiz {
             let value = match q {
-                Quantiz::NoDither => value as f32,
+                Quantiz::NoDither => value as f64,
                 Quantiz::SubtractiveDither1(seq) => {
-                    let ri = seq.next();
+                    let ri = seq.next() as f64;
 
-                    (value as f32) - ri + 0.5
+                    (value as f64) - ri + 0.5
                 }
                 Quantiz::SubtractiveDither2(seq) => {
-                    let ri = seq.next();
-                    // FIXME: i32::MIN is -2147483648 !
-                    if value == -2147483647 {
+                    let ri = seq.next() as f64;
+                    if value == ZERO_VALUE {
                         0.0
                     } else {
-                        (value as f32) - ri + 0.5
+                        (value as f64) - ri + 0.5
                     }
                 }
             };
 
-            value * self.scale + self.zero
+            value.mul_add(self.scale, self.zero) as f32
         } else {
             f32::from_bits(value as u32)
         }

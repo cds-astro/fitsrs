@@ -633,8 +633,8 @@ where
 
             *scale = if let Some(z_scale_idx) = z_scale_idx {
                 match row_data[*z_scale_idx] {
-                    DataValue::Float { value, .. } => value,
-                    DataValue::Double { value, .. } => value as f32,
+                    DataValue::Float { value, .. } => value as f64,
+                    DataValue::Double { value, .. } => value,
                     _ => unreachable!(),
                 }
             } else {
@@ -643,8 +643,8 @@ where
 
             *zero = if let Some(z_zero_idx) = z_zero_idx {
                 match row_data[*z_zero_idx] {
-                    DataValue::Float { value, .. } => value,
-                    DataValue::Double { value, .. } => value as f32,
+                    DataValue::Float { value, .. } => value as f64,
+                    DataValue::Double { value, .. } => value,
                     _ => unreachable!(),
                 }
             } else {
@@ -839,8 +839,8 @@ where
 
             *scale = if let Some(z_scale_idx) = z_scale_idx {
                 match row_data[*z_scale_idx] {
-                    DataValue::Float { value, .. } => value,
-                    DataValue::Double { value, .. } => value as f32,
+                    DataValue::Float { value, .. } => value as f64,
+                    DataValue::Double { value, .. } => value,
                     _ => unreachable!(),
                 }
             } else {
@@ -849,8 +849,8 @@ where
 
             *zero = if let Some(z_zero_idx) = z_zero_idx {
                 match row_data[*z_zero_idx] {
-                    DataValue::Float { value, .. } => value,
-                    DataValue::Double { value, .. } => value as f32,
+                    DataValue::Float { value, .. } => value as f64,
+                    DataValue::Double { value, .. } => value,
                     _ => unreachable!(),
                 }
             } else {
