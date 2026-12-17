@@ -93,9 +93,10 @@ pub struct F64Keywords {
 impl F64Keywords {
     /// Value of the pixel stored as `value` in the decompressed tile: the bits of an IEEE
     /// float64 when the tile is not quantized, otherwise the quantized integer, which is
-    /// restored to the real floating point value
-    fn unquantize(&mut self, value: i64) -> f64 {
-        let Some(q) = &mut self.quantiz else {
+    /// restored to the real floating point value. A tile is quantized when the table has
+    /// `ZSCALE` or `ZZERO` and the tile is in `COMPRESSED_DATA` (`in_compressed_data`).
+    fn unquantize(&mut self, value: i64, in_compressed_data: bool) -> f64 {
+        let Some(q) = self.quantiz.as_mut().filter(|_| in_compressed_data) else {
             return f64::from_bits(value as u64);
         };
         // Quantized tiles hold integers of at most 4 bytes
@@ -132,43 +133,42 @@ impl F64Keywords {
 }
 
 impl F32Keywords {
-    /// Unquantize the integer decoded value to the real floating point value
-    fn unquantize(&mut self, value: i32) -> f32 {
+    /// Value of the pixel stored as `value` in the decompressed tile: the bits of an IEEE
+    /// float32 when the tile is not quantized, otherwise the quantized integer, which is
+    /// restored to the real floating point value. A tile is quantized when the table has
+    /// `ZSCALE` or `ZZERO` and the tile is in `COMPRESSED_DATA` (`in_compressed_data`).
+    fn unquantize(&mut self, value: i32, in_compressed_data: bool) -> f32 {
+        let Some(q) = self.quantiz.as_mut().filter(|_| in_compressed_data) else {
+            return f32::from_bits(value as u32);
+        };
+
         // map the NaN if value corresponds to BLANK
-        if let Some(z_blank) = self.z_blank {
-            if z_blank == value {
-                // Blank pixels use up a random value too.
-                if let Some(Quantiz::SubtractiveDither1(seq) | Quantiz::SubtractiveDither2(seq)) =
-                    &mut self.quantiz
-                {
-                    seq.next();
-                }
-                return f32::NAN;
+        if self.z_blank == Some(value) {
+            // Blank pixels use up a random value too.
+            if let Quantiz::SubtractiveDither1(seq) | Quantiz::SubtractiveDither2(seq) = q {
+                seq.next();
             }
+            return f32::NAN;
         }
 
-        if let Some(q) = &mut self.quantiz {
-            let value = match q {
-                Quantiz::NoDither => value as f64,
-                Quantiz::SubtractiveDither1(seq) => {
-                    let ri = seq.next() as f64;
+        let value = match q {
+            Quantiz::NoDither => value as f64,
+            Quantiz::SubtractiveDither1(seq) => {
+                let ri = seq.next() as f64;
 
+                (value as f64) - ri + 0.5
+            }
+            Quantiz::SubtractiveDither2(seq) => {
+                let ri = seq.next() as f64;
+                if value == ZERO_VALUE {
+                    return 0.0;
+                } else {
                     (value as f64) - ri + 0.5
                 }
-                Quantiz::SubtractiveDither2(seq) => {
-                    let ri = seq.next() as f64;
-                    if value == ZERO_VALUE {
-                        return 0.0;
-                    } else {
-                        (value as f64) - ri + 0.5
-                    }
-                }
-            };
+            }
+        };
 
-            value.mul_add(self.scale, self.zero) as f32
-        } else {
-            f32::from_bits(value as u32)
-        }
+        value.mul_add(self.scale, self.zero) as f32
     }
 }
 
@@ -988,6 +988,325 @@ mod tests {
         );
         for (k, expected, value) in values {
             assert_eq!(value, expected, "pixel {k}: {value:#x} != {expected:#x}");
+        }
+    }
+
+    /// Pixels `(index, value, bits)` of the tile-compressed float image in `bytes`, sorted by
+    /// index, where `bits` are those of the float32 or float64 pixel.
+    fn decode_floats(bytes: &[u8]) -> Vec<(usize, f64, u64)> {
+        let mut fits = Fits::from_reader(Cursor::new(bytes));
+        let mut values = vec![];
+        while let Some(Ok(hdu)) = fits.next() {
+            if let HDU::XBinaryTable(hdu) = hdu {
+                match fits.get_data(&hdu) {
+                    BinaryTableData::TileCompressed(Pixels::F32(it)) => {
+                        values.extend(it.map(|(k, v)| (k, v as f64, v.to_bits() as u64)))
+                    }
+                    BinaryTableData::TileCompressed(Pixels::F64(it)) => {
+                        values.extend(it.map(|(k, v)| (k, v, v.to_bits())))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        values.sort_unstable_by_key(|v| v.0);
+        values
+    }
+
+    /// Check the pixels of an image of `test_fallback_tile_f32` or `_f64`: row 2 (pixels 16
+    /// to 23) is outside `COMPRESSED_DATA` and must decode to `input_bits`, the others must
+    /// decode within `tolerance` of `expected`.
+    fn check_fallback_tile(
+        bytes: &[u8],
+        expected: &[f64; 64],
+        input_bits: impl Fn(usize) -> u64,
+        tolerance: f64,
+    ) {
+        let pixels = decode_floats(bytes);
+        assert!(
+            pixels.iter().map(|v| v.0).eq(0..64),
+            "{} pixels decoded",
+            pixels.len()
+        );
+        for (k, g, bits) in pixels {
+            let e = expected[k];
+            if (16..24).contains(&k) {
+                let e = input_bits(k);
+                assert_eq!(bits, e, "pixel {k}: {bits:#x} != {e:#x}");
+            } else if e.is_nan() {
+                assert!(g.is_nan(), "pixel {}: {} is not NaN", k, g);
+            } else {
+                assert!((g - e).abs() < tolerance, "pixel {}: {} != {}", k, g, e);
+            }
+        }
+    }
+
+    /// 8 x 8 float32 image quantized with RICE_1 + SUBTRACTIVE_DITHER_2, ZDITHER0 = 17, a step
+    /// of 0.01 and one tile per row, written by astropy. Row 2 holds inf, so it cannot be
+    /// quantized: astropy stores that tile, unquantized, in `GZIP_COMPRESSED_DATA` and leaves
+    /// its `COMPRESSED_DATA` empty. The row also holds NaN, -0.0 and -1.4e-45, whose bits are
+    /// those of ZBLANK as astropy (-2147483648, written here because of the NaN in row 5)
+    /// and CFITSIO (-2147483647) write it; the row must decode bit for bit. The other rows
+    /// must decode to what astropy decodes:
+    ///
+    /// ```python
+    /// k = np.arange(64).reshape(8, 8)
+    /// for dtype, name in [(np.float32, "f32"), (np.float64, "f64")]:
+    ///     img = (100 + 0.37 * k).astype(dtype)
+    ///     img[2, 1], img[2, 4], img[2, 7], img[5, 3] = np.inf, np.nan, -0.0, np.nan
+    ///     img[2, 6] = np.array([0x80000001], dtype=np.uint32).view(np.float32)[0]
+    ///     hdu = fits.CompImageHDU(img, compression_type="RICE_1", tile_shape=(1, 8),
+    ///                             quantize_level=-0.01, quantize_method=2, dither_seed=17)
+    ///     fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(f"rice_{name}_dither2_fallback.fits")
+    /// ```
+    ///
+    /// The `uncompressed` images hold the same tables, with the tile of row 2 in a
+    /// `UNCOMPRESSED_DATA` field instead, as CFITSIO wrote such tiles until about 2011.
+    /// astropy does not write that field: astropy writes the tile to `GZIP_COMPRESSED_DATA`,
+    /// this script moves it, inflated, to a `UNCOMPRESSED_DATA` field of the image type, and
+    /// astropy decodes the float32 result to the same pixels as the original. The float64
+    /// table also keeps a `GZIP_COMPRESSED_DATA` field, empty in every row (see
+    /// `test_fallback_tile_f64`):
+    ///
+    /// ```python
+    /// for name in ["f32", "f64"]:
+    ///     with fits.open(f"rice_{name}_dither2_fallback.fits", disable_image_compression=True) as hdul:
+    ///         bt = hdul[1]
+    ///         dtype, tform = {-32: (">f4", "1PE"), -64: (">f8", "1PD")}[bt.header["ZBITPIX"]]
+    ///         tiles = [np.frombuffer(gzip.decompress(t.tobytes()), dtype)
+    ///                  for t in bt.data["GZIP_COMPRESSED_DATA"]]
+    ///         cols = [fits.Column("COMPRESSED_DATA", "1PB", array=bt.data["COMPRESSED_DATA"])]
+    ///         if name == "f64":
+    ///             empty = [np.zeros(0, np.uint8)] * len(tiles)
+    ///             cols.append(fits.Column("GZIP_COMPRESSED_DATA", "1PB", array=empty))
+    ///         cols += [fits.Column("UNCOMPRESSED_DATA", tform, array=tiles),
+    ///                  fits.Column("ZSCALE", "1D", array=bt.data["ZSCALE"]),
+    ///                  fits.Column("ZZERO", "1D", array=bt.data["ZZERO"])]
+    ///         table = fits.BinTableHDU.from_columns(cols)
+    ///         for card in bt.header.cards:
+    ///             if card.keyword.startswith("Z") or card.keyword == "EXTNAME":
+    ///                 table.header.append(card)
+    ///         fits.HDUList([fits.PrimaryHDU(), table]).writeto(f"rice_{name}_dither2_uncompressed.fits")
+    /// ```
+    #[test_case(include_bytes!("test_data/rice_f32_dither2_fallback.fits"); "gzip_compressed_data")]
+    #[test_case(include_bytes!("test_data/rice_f32_dither2_uncompressed.fits"); "uncompressed_data")]
+    fn test_fallback_tile_f32(bytes: &[u8]) {
+        let expected: [f64; 64] = [
+            100.0011215209961,
+            100.37220764160156,
+            100.74421691894531,
+            101.1113052368164,
+            101.48246002197266,
+            101.84828186035156,
+            102.2182388305664,
+            102.58985900878906,
+            102.96041107177734,
+            103.32967376708984,
+            103.70281219482422,
+            104.07453155517578,
+            104.4382095336914,
+            104.8082046508789,
+            105.17565155029297,
+            105.55116271972656,
+            105.91999816894531,
+            f64::INFINITY,
+            106.66000366210938,
+            107.02999877929688,
+            f64::NAN,
+            107.7699966430664,
+            -1.401298464324817e-45,
+            -0.0,
+            108.884521484375,
+            109.24763488769531,
+            109.62171173095703,
+            109.9886703491211,
+            110.35742950439453,
+            110.72509002685547,
+            111.1013412475586,
+            111.47252655029297,
+            111.84396362304688,
+            112.21085357666016,
+            112.57923126220703,
+            112.94622802734375,
+            113.32059478759766,
+            113.68769836425781,
+            114.05630493164062,
+            114.42784118652344,
+            114.79771423339844,
+            115.16779327392578,
+            115.53555297851562,
+            f64::NAN,
+            116.27560424804688,
+            116.65178680419922,
+            117.02040100097656,
+            117.38983154296875,
+            117.76266479492188,
+            118.13398742675781,
+            118.5028076171875,
+            118.86865234375,
+            119.23804473876953,
+            119.6070556640625,
+            119.97804260253906,
+            120.34747314453125,
+            120.7204818725586,
+            121.09236145019531,
+            121.45834350585938,
+            121.83383178710938,
+            122.2029037475586,
+            122.57386779785156,
+            122.93952941894531,
+            123.31494140625,
+        ];
+        let input = |k: usize| match k {
+            17 => f32::INFINITY,
+            20 => f32::from_bits(0x7fc0_0000),
+            22 => f32::from_bits(0x8000_0001),
+            23 => -0.0,
+            _ => (100.0 + 0.37 * k as f64) as f32,
+        };
+        // Decoders compute ZZERO + ZSCALE * q in float64, with ZZERO = 2.1e7 here, and round
+        // it differently by up to 1.9e-9 depending on whether they fuse the multiply-add. That
+        // can move the float32 pixel by one step, 7.6e-6 below 128.
+        check_fallback_tile(bytes, &expected, |k| input(k).to_bits() as u64, 1e-5);
+    }
+
+    /// The float64 images of `test_fallback_tile_f32`. The `uncompressed` table also has a
+    /// `GZIP_COMPRESSED_DATA` field, empty in every row, so the tile must be read from the
+    /// field that holds it. astropy reads `GZIP_COMPRESSED_DATA` whenever the table has that
+    /// field, so it cannot decode this image; CFITSIO, which reads `UNCOMPRESSED_DATA` first,
+    /// reads the same pixels as from the original, as astropy does from the table without
+    /// the empty field.
+    #[test_case(include_bytes!("test_data/rice_f64_dither2_fallback.fits"); "gzip_compressed_data")]
+    #[test_case(include_bytes!("test_data/rice_f64_dither2_uncompressed.fits"); "uncompressed_data")]
+    fn test_fallback_tile_f64(bytes: &[u8]) {
+        let expected: [f64; 64] = [
+            100.00112168600138,
+            100.37220705921484,
+            100.74421734867504,
+            101.11130255413124,
+            101.48246074276133,
+            101.84828211519982,
+            102.21823757987683,
+            102.58986057505324,
+            102.96041349790066,
+            103.32967231781024,
+            103.70281039149738,
+            104.07452952896365,
+            104.43821131881599,
+            104.80820699278547,
+            105.17565302091123,
+            105.55116492104906,
+            105.92,
+            f64::INFINITY,
+            106.66,
+            107.03,
+            f64::NAN,
+            107.77,
+            -1.401298464324817e-45,
+            -0.0,
+            108.88452535462696,
+            109.2476391742161,
+            109.62171764228378,
+            109.9886735914944,
+            110.35743586180875,
+            110.72508958589086,
+            111.10134656314523,
+            111.47252955445954,
+            111.84396566315073,
+            112.21085970936284,
+            112.57923281857596,
+            112.94623432003928,
+            113.32059958180935,
+            113.68770248269209,
+            114.05630731568543,
+            114.42784351934843,
+            114.79771391523524,
+            115.16779231329727,
+            115.53555245550977,
+            f64::NAN,
+            116.27559833454494,
+            116.65178435604756,
+            117.02039560726891,
+            117.38982848704245,
+            117.7626640078575,
+            118.13398361778296,
+            118.50280587659465,
+            118.8686528003517,
+            119.23803989422233,
+            119.60705226085219,
+            119.97803752210652,
+            120.34747053777865,
+            120.72048148936447,
+            121.09236378858171,
+            121.45834494914834,
+            121.83383426627887,
+            122.2029043445087,
+            122.57386320329019,
+            122.93953020208635,
+            123.31493914831566,
+        ];
+        let input = |k: usize| match k {
+            17 => f64::INFINITY,
+            20 => f64::from_bits(0x7ff8_0000_0000_0000),
+            22 => f32::from_bits(0x8000_0001) as f64,
+            23 => -0.0,
+            _ => 100.0 + 0.37 * k as f64,
+        };
+        // Decoders compute ZZERO + ZSCALE * q with ZZERO = 2.1e7 here, and round it
+        // differently by up to 1.9e-9 depending on whether they fuse the multiply-add
+        check_fallback_tile(bytes, &expected, |k| input(k).to_bits(), 1e-8);
+    }
+
+    /// 8 x 8 float64 image 1e8 + 0.001 * k for k = 0..63, compressed by CFITSIO 4.7.0 with
+    /// `fpack -r -q 4`. The image has no noise, so no tile can be quantized: CFITSIO writes
+    /// every tile to `GZIP_COMPRESSED_DATA`, the field after `ZSCALE` and `ZZERO`, and leaves
+    /// `COMPRESSED_DATA` empty. The pixels must be those CFITSIO reads, the input values.
+    #[test]
+    fn test_gzip_compressed_data_fallback_cfitsio() {
+        let bytes = include_bytes!("test_data/fpack_rice_f64_gzip_fallback.fits");
+        let pixels = decode_floats(bytes);
+        assert!(
+            pixels.iter().map(|v| v.0).eq(0..64),
+            "{} pixels decoded",
+            pixels.len()
+        );
+        for (k, _, bits) in pixels {
+            let e = (1e8 + 0.001 * k as f64).to_bits();
+            assert_eq!(bits, e, "pixel {k}: {bits:#x} != {e:#x}");
+        }
+    }
+
+    /// 8 x 8 float32 image 1e3 + 0.001 * k for k = 0..63, compressed losslessly with GZIP_2
+    /// by CFITSIO 4.7.0, with pixel 5 set to -1.4e-45, whose bits are those of ZBLANK =
+    /// -2147483647, pixel 6 to -0.0 and pixel 9 to NaN. Writing with `fits_write_imgnull`
+    /// makes CFITSIO write that ZBLANK. The table has no `ZSCALE` or `ZZERO` field, so the
+    /// tile holds IEEE values, to which ZBLANK does not apply: the pixels must be the input
+    /// values, as CFITSIO reads them without null checking (funpack writes 0.0 for both
+    /// -1.4e-45 and -0.0).
+    ///
+    /// ```c
+    /// fits_set_compression_type(fp, GZIP_2, &status);
+    /// fits_set_quantize_level(fp, 0.0, &status);
+    /// fits_create_img(fp, FLOAT_IMG, 2, naxes, &status);
+    /// fits_write_imgnull(fp, TFLOAT, 1, 64, img, &nulval, &status); /* nulval = -999 */
+    /// ```
+    #[test]
+    fn test_raw_f32_ignores_zblank() {
+        let bytes = include_bytes!("test_data/cfitsio_gzip_2_f32_zblank.fits");
+        let pixels = decode_floats(bytes);
+        assert!(
+            pixels.iter().map(|v| v.0).eq(0..64),
+            "{} pixels decoded",
+            pixels.len()
+        );
+        for (k, _, bits) in pixels {
+            let e = match k {
+                5 => 0x8000_0001,
+                6 => 0x8000_0000,
+                9 => 0x7fc0_0000,
+                _ => ((1e3 + 0.001 * k as f64) as f32).to_bits(),
+            } as u64;
+            assert_eq!(bits, e, "pixel {k}: {bits:#x} != {e:#x}");
         }
     }
 

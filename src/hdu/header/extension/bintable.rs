@@ -147,6 +147,15 @@ pub struct TileCompressedImage {
 
     /// Mandatory fields. Data compressed idx of the field
     pub(crate) data_compressed_idx: usize,
+
+    /// Index of the `GZIP_COMPRESSED_DATA` field, if any. A tile that could not be quantized
+    /// has an empty `COMPRESSED_DATA`, and its pixel values are in this field, compressed with
+    /// GZIP_1.
+    pub(crate) gzip_compressed_data_idx: Option<usize>,
+
+    /// Index of the `UNCOMPRESSED_DATA` field, if any. Older writers stored there, without
+    /// compression, the pixel values of a tile that could not be quantized.
+    pub(crate) uncompressed_data_idx: Option<usize>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
@@ -481,9 +490,11 @@ impl Xtension for BinTable {
             })
             .collect();
 
+        let gzip_compressed_data_idx = find_field_by_ttype(&ttypes, "GZIP_COMPRESSED_DATA");
+        let uncompressed_data_idx = find_field_by_ttype(&ttypes, "UNCOMPRESSED_DATA");
         let data_compressed_idx = find_field_by_ttype(&ttypes, "COMPRESSED_DATA")
             // Find for a GZIP_DATA_COMPRESSED named field
-            .or(find_field_by_ttype(&ttypes, "GZIP_COMPRESSED_DATA"));
+            .or(gzip_compressed_data_idx);
 
         // Fill the headers with these specific tile compressed image keywords
         let z_image = if let (
@@ -506,6 +517,8 @@ impl Xtension for BinTable {
                 z_quantiz,
                 z_dither_0,
                 data_compressed_idx,
+                gzip_compressed_data_idx,
+                uncompressed_data_idx,
             };
 
             match (z_cmp_type, z_bitpix) {

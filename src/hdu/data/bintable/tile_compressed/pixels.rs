@@ -7,7 +7,9 @@ use super::{
     TileDesc, U8Keywords,
 };
 use crate::error::Error;
-use crate::hdu::header::extension::bintable::{BinTable, TileCompressedImage, ZCmpType};
+use crate::hdu::header::extension::bintable::{
+    BinTable, TFormType, TileCompressedImage, VariableArrayTy, ZCmpType,
+};
 use crate::hdu::header::{Bitpix, Header};
 use crate::{TableData, TableRowData};
 use std::io::{Read, Seek, SeekFrom};
@@ -44,6 +46,20 @@ impl<R> Pixels<R> {
     }
 }
 
+/// Field of a binary table row that holds a tile
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TileColumn {
+    /// `COMPRESSED_DATA` (`GZIP_COMPRESSED_DATA` in a table without it): the tile compressed
+    /// with `ZCMPTYPE`, quantized if the table has `ZSCALE` or `ZZERO`
+    Compressed,
+    /// `GZIP_COMPRESSED_DATA`: the pixel values of a tile that could not be quantized,
+    /// compressed with GZIP_1
+    GzipCompressed,
+    /// `UNCOMPRESSED_DATA`: the pixel values of a tile that could not be quantized, of
+    /// `bytepix` bytes each
+    Uncompressed { bytepix: usize },
+}
+
 #[derive(Debug)]
 pub struct It<R, K>
 where
@@ -65,7 +81,12 @@ where
     z_tile: Box<[usize]>,
     z_naxis: Box<[usize]>,
     z_cmp_type: ZCmpType,
+    z_bitpix: Bitpix,
     data_compressed_idx: usize,
+    gzip_compressed_data_idx: Option<usize>,
+    uncompressed_data_idx: Option<usize>,
+    /// Field holding the current tile
+    tile_column: TileColumn,
 
     tile_origin: Box<[usize]>,
     tile_shape: Box<[usize]>,
@@ -122,7 +143,10 @@ where
         let TileCompressedImage {
             z_tilen,
             z_cmp_type,
+            z_bitpix,
             data_compressed_idx,
+            gzip_compressed_data_idx,
+            uncompressed_data_idx,
             z_naxisn,
             ..
         } = config;
@@ -152,6 +176,9 @@ where
             tile_shape: vec![0; z_tilen.len()].into_boxed_slice(),
 
             data_compressed_idx: *data_compressed_idx,
+            gzip_compressed_data_idx: *gzip_compressed_data_idx,
+            uncompressed_data_idx: *uncompressed_data_idx,
+            tile_column: TileColumn::Compressed,
             z_tile: z_tilen.clone(),
             z_naxis: z_naxisn
                 .iter()
@@ -159,7 +186,86 @@ where
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             z_cmp_type: *z_cmp_type,
+            z_bitpix: *z_bitpix,
         }
+    }
+
+    /// Field of `row_data` that holds the tile of `num_pixels` pixels, and the offset of the
+    /// tile in the heap. A tile that could not be quantized has an empty `COMPRESSED_DATA`;
+    /// its pixel values are in `UNCOMPRESSED_DATA`, as older writers stored them, or in
+    /// `GZIP_COMPRESSED_DATA`. Take the first of these fields, in CFITSIO's order, that holds
+    /// the tile.
+    fn tile_location(
+        &self,
+        row_data: &[DataValue],
+        num_pixels: u64,
+    ) -> Result<(TileColumn, u64), Error> {
+        let descriptor = |idx: usize| match row_data[idx] {
+            DataValue::VariableLengthArray32 {
+                num_elems,
+                offset_byte,
+            } => Ok((num_elems as u64, offset_byte as u64)),
+            DataValue::VariableLengthArray64 {
+                num_elems,
+                offset_byte,
+            } => Ok((num_elems, offset_byte)),
+            _ => Err(Error::StaticError(
+                "Tile field is not a variable-length array",
+            )),
+        };
+
+        let (num_elems, byte_offset) = descriptor(self.data_compressed_idx)?;
+        if num_elems > 0 {
+            return Ok((TileColumn::Compressed, byte_offset));
+        }
+
+        if let Some(idx) = self.uncompressed_data_idx {
+            let (num_elems, byte_offset) = descriptor(idx)?;
+            if num_elems > 0 {
+                // The values have the type of the image pixels
+                let (ty, bytepix) = match self.z_bitpix {
+                    Bitpix::U8 => (VariableArrayTy::B, 1),
+                    Bitpix::I16 => (VariableArrayTy::I, 2),
+                    Bitpix::I32 => (VariableArrayTy::J, 4),
+                    Bitpix::F32 => (VariableArrayTy::E, 4),
+                    Bitpix::F64 => (VariableArrayTy::D, 8),
+                    Bitpix::I64 => {
+                        return Err(Error::StaticError(
+                            "Tile-compressed images of 64-bit integers are not supported",
+                        ))
+                    }
+                };
+                return match self.row_it.get_ctx().tforms[idx] {
+                    TFormType::P { ty: t, .. } | TFormType::Q { ty: t, .. } if t == ty => {
+                        if num_elems == num_pixels {
+                            Ok((TileColumn::Uncompressed { bytepix }, byte_offset))
+                        } else {
+                            Err(Error::StaticError(
+                                "UNCOMPRESSED_DATA does not hold one value per tile pixel",
+                            ))
+                        }
+                    }
+                    _ => Err(Error::StaticError(
+                        "UNCOMPRESSED_DATA does not hold values of the image type",
+                    )),
+                };
+            }
+        }
+
+        // In a table without COMPRESSED_DATA, GZIP_COMPRESSED_DATA is the field read above
+        if let Some(idx) = self
+            .gzip_compressed_data_idx
+            .filter(|&idx| idx != self.data_compressed_idx)
+        {
+            let (num_elems, byte_offset) = descriptor(idx)?;
+            if num_elems > 0 {
+                return Ok((TileColumn::GzipCompressed, byte_offset));
+            }
+        }
+
+        Err(Error::StaticError(
+            "Tile has no data in COMPRESSED_DATA, UNCOMPRESSED_DATA or GZIP_COMPRESSED_DATA",
+        ))
     }
 
     /// Integer value of the pixel `idx` of the decompressed tile. A pixel of 8 bytes is the
@@ -167,7 +273,12 @@ where
     fn tile_value(&self, idx: usize) -> i64 {
         let (buf, bytepix) = (&self.buf, self.bytepix);
         let mut be = [0_u8; 8];
-        match self.z_cmp_type {
+        // Tiles outside COMPRESSED_DATA hold big-endian values, as GZIP_1 tiles do
+        let z_cmp_type = match self.tile_column {
+            TileColumn::Compressed => self.z_cmp_type,
+            _ => ZCmpType::Gzip1,
+        };
+        match z_cmp_type {
             // Big-endian values
             ZCmpType::Gzip1 => be[..bytepix].copy_from_slice(&buf[idx * bytepix..][..bytepix]),
             // GZIP_2 shuffles the bytes: the most significant byte of every pixel first, and so on
@@ -199,15 +310,25 @@ where
     }
 }
 
-/// Decompress a tile of `num_pixels` pixels from `reader` into `buf` and return the number of
-/// bytes per pixel, which is at most `max_bytepix`.
+/// Decompress a tile of `num_pixels` pixels stored in `column` from `reader` into `buf` and
+/// return the number of bytes per pixel, which is at most `max_bytepix`.
 fn decompress_tile<R: Read>(
     reader: &mut R,
     z_cmp_type: ZCmpType,
+    column: TileColumn,
     buf: &mut Vec<u8>,
     num_pixels: usize,
     max_bytepix: usize,
 ) -> Result<usize, Error> {
+    let z_cmp_type = match column {
+        TileColumn::Compressed => z_cmp_type,
+        TileColumn::GzipCompressed => ZCmpType::Gzip1,
+        TileColumn::Uncompressed { bytepix } => {
+            buf.resize(num_pixels * bytepix, 0);
+            reader.read_exact(buf)?;
+            return Ok(bytepix);
+        }
+    };
     match z_cmp_type {
         ZCmpType::Gzip1 | ZCmpType::Gzip2 => {
             // As CFITSIO does, infer the number of bytes per pixel from the decompressed size:
@@ -259,18 +380,6 @@ where
         if self.desc.remaining_pixels == 0 {
             let row_data = self.row_it.next()?;
 
-            let (_, byte_offset) = match row_data[self.data_compressed_idx] {
-                DataValue::VariableLengthArray32 {
-                    num_elems,
-                    offset_byte,
-                } => (num_elems as u64, offset_byte as u64),
-                DataValue::VariableLengthArray64 {
-                    num_elems,
-                    offset_byte,
-                } => (num_elems, offset_byte),
-                _ => unreachable!(),
-            };
-
             let ctx = self.row_it.get_ctx();
             let row_idx = self.row_it.get_row_idx();
 
@@ -281,6 +390,8 @@ where
             self.tile_shape = shape.into_boxed_slice();
 
             let num_pixels = self.tile_shape.iter().product::<usize>() as u64;
+            let (tile_column, byte_offset) = self.tile_location(&row_data, num_pixels).ok()?;
+            self.tile_column = tile_column;
 
             self.desc.n_pixels = num_pixels;
             self.desc.remaining_pixels = num_pixels;
@@ -304,12 +415,14 @@ where
                         z_cmp_type,
                         bytepix,
                         max_bytepix,
+                        tile_column,
                         ..
                     } = s;
                     // For GZIP2, the byte shuffling is undone in the next method
                     *bytepix = decompress_tile(
                         row_it.get_reader(),
                         *z_cmp_type,
+                        *tile_column,
                         buf,
                         num_pixels as usize,
                         *max_bytepix,
@@ -363,18 +476,6 @@ where
         if self.desc.remaining_pixels == 0 {
             let row_data = self.row_it.next()?;
 
-            let (_, byte_offset) = match row_data[self.data_compressed_idx] {
-                DataValue::VariableLengthArray32 {
-                    num_elems,
-                    offset_byte,
-                } => (num_elems as u64, offset_byte as u64),
-                DataValue::VariableLengthArray64 {
-                    num_elems,
-                    offset_byte,
-                } => (num_elems, offset_byte),
-                _ => unreachable!(),
-            };
-
             let ctx = self.row_it.get_ctx();
             let row_idx = self.row_it.get_row_idx();
 
@@ -385,6 +486,8 @@ where
             self.tile_shape = shape.into_boxed_slice();
 
             let num_pixels = self.tile_shape.iter().product::<usize>() as u64;
+            let (tile_column, byte_offset) = self.tile_location(&row_data, num_pixels).ok()?;
+            self.tile_column = tile_column;
 
             self.desc.n_pixels = num_pixels;
             self.desc.remaining_pixels = num_pixels;
@@ -407,12 +510,14 @@ where
                         z_cmp_type,
                         bytepix,
                         max_bytepix,
+                        tile_column,
                         ..
                     } = s;
                     // For GZIP2, the byte shuffling is undone in the next method
                     *bytepix = decompress_tile(
                         row_it.get_reader(),
                         *z_cmp_type,
+                        *tile_column,
                         buf,
                         num_pixels as usize,
                         *max_bytepix,
@@ -466,18 +571,6 @@ where
         if self.desc.remaining_pixels == 0 {
             let row_data = self.row_it.next()?;
 
-            let (_, byte_offset) = match row_data[self.data_compressed_idx] {
-                DataValue::VariableLengthArray32 {
-                    num_elems,
-                    offset_byte,
-                } => (num_elems as u64, offset_byte as u64),
-                DataValue::VariableLengthArray64 {
-                    num_elems,
-                    offset_byte,
-                } => (num_elems, offset_byte),
-                _ => unreachable!(),
-            };
-
             let ctx = self.row_it.get_ctx();
             let row_idx = self.row_it.get_row_idx();
 
@@ -488,6 +581,8 @@ where
             self.tile_shape = shape.into_boxed_slice();
 
             let num_pixels = self.tile_shape.iter().product::<usize>() as u64;
+            let (tile_column, byte_offset) = self.tile_location(&row_data, num_pixels).ok()?;
+            self.tile_column = tile_column;
 
             self.desc.n_pixels = num_pixels;
             self.desc.remaining_pixels = num_pixels;
@@ -510,12 +605,14 @@ where
                         z_cmp_type,
                         bytepix,
                         max_bytepix,
+                        tile_column,
                         ..
                     } = s;
                     // For GZIP2, the byte shuffling is undone in the next method
                     *bytepix = decompress_tile(
                         row_it.get_reader(),
                         *z_cmp_type,
+                        *tile_column,
                         buf,
                         num_pixels as usize,
                         *max_bytepix,
@@ -569,18 +666,6 @@ where
         if self.desc.remaining_pixels == 0 {
             let row_data = self.row_it.next()?;
 
-            let (_, byte_offset) = match row_data[self.data_compressed_idx] {
-                DataValue::VariableLengthArray32 {
-                    num_elems,
-                    offset_byte,
-                } => (num_elems as u64, offset_byte as u64),
-                DataValue::VariableLengthArray64 {
-                    num_elems,
-                    offset_byte,
-                } => (num_elems, offset_byte),
-                _ => unreachable!(),
-            };
-
             let ctx = self.row_it.get_ctx();
             let row_idx = self.row_it.get_row_idx();
 
@@ -591,6 +676,8 @@ where
             self.tile_shape = shape.into_boxed_slice();
 
             let num_pixels = self.tile_shape.iter().product::<usize>() as u64;
+            let (tile_column, byte_offset) = self.tile_location(&row_data, num_pixels).ok()?;
+            self.tile_column = tile_column;
 
             self.desc.n_pixels = num_pixels;
             self.desc.remaining_pixels = num_pixels;
@@ -665,16 +752,27 @@ where
                         z_cmp_type,
                         bytepix,
                         max_bytepix,
+                        tile_column,
+                        desc,
                         ..
                     } = s;
                     // For GZIP2, the byte shuffling is undone in the next method
                     *bytepix = decompress_tile(
                         row_it.get_reader(),
                         *z_cmp_type,
+                        *tile_column,
                         buf,
                         num_pixels as usize,
                         *max_bytepix,
                     )?;
+                    // Tiles that are not quantized hold IEEE values
+                    let quantized =
+                        *tile_column == TileColumn::Compressed && desc.keywords.quantiz.is_some();
+                    if !quantized && *bytepix != 4 {
+                        return Err(Error::StaticError(
+                            "Float32 tile must hold 4 bytes per pixel unless quantized",
+                        ));
+                    }
 
                     Ok(())
                 },
@@ -686,7 +784,11 @@ where
         // There is remaining pixels inside our buffer, we simply return the current one
         let idx = (self.desc.n_pixels - self.desc.remaining_pixels) as usize;
 
-        let value = self.desc.keywords.unquantize(self.tile_value(idx) as i32);
+        let in_compressed_data = self.tile_column == TileColumn::Compressed;
+        let value = self
+            .desc
+            .keywords
+            .unquantize(self.tile_value(idx) as i32, in_compressed_data);
         // Current pixel position inside the tile
         let mut local_idx = idx;
 
@@ -724,18 +826,6 @@ where
         if self.desc.remaining_pixels == 0 {
             let row_data = self.row_it.next()?;
 
-            let (_, byte_offset) = match row_data[self.data_compressed_idx] {
-                DataValue::VariableLengthArray32 {
-                    num_elems,
-                    offset_byte,
-                } => (num_elems as u64, offset_byte as u64),
-                DataValue::VariableLengthArray64 {
-                    num_elems,
-                    offset_byte,
-                } => (num_elems, offset_byte),
-                _ => unreachable!(),
-            };
-
             let ctx = self.row_it.get_ctx();
             let row_idx = self.row_it.get_row_idx();
 
@@ -746,6 +836,8 @@ where
             self.tile_shape = shape.into_boxed_slice();
 
             let num_pixels = self.tile_shape.iter().product::<usize>() as u64;
+            let (tile_column, byte_offset) = self.tile_location(&row_data, num_pixels).ok()?;
+            self.tile_column = tile_column;
 
             self.desc.n_pixels = num_pixels;
             self.desc.remaining_pixels = num_pixels;
@@ -820,6 +912,7 @@ where
                         z_cmp_type,
                         bytepix,
                         max_bytepix,
+                        tile_column,
                         desc,
                         ..
                     } = s;
@@ -827,12 +920,15 @@ where
                     *bytepix = decompress_tile(
                         row_it.get_reader(),
                         *z_cmp_type,
+                        *tile_column,
                         buf,
                         num_pixels as usize,
                         *max_bytepix,
                     )?;
                     // Quantized tiles hold integers of at most 4 bytes, the others IEEE values
-                    if desc.keywords.quantiz.is_some() == (*bytepix == 8) {
+                    let quantized =
+                        *tile_column == TileColumn::Compressed && desc.keywords.quantiz.is_some();
+                    if quantized == (*bytepix == 8) {
                         return Err(Error::StaticError(
                             "Float64 tile must hold 8 bytes per pixel unless quantized, and at most 4 if quantized",
                         ));
@@ -848,7 +944,11 @@ where
         // There is remaining pixels inside our buffer, we simply return the current one
         let idx = (self.desc.n_pixels - self.desc.remaining_pixels) as usize;
 
-        let value = self.desc.keywords.unquantize(self.tile_value(idx));
+        let in_compressed_data = self.tile_column == TileColumn::Compressed;
+        let value = self
+            .desc
+            .keywords
+            .unquantize(self.tile_value(idx), in_compressed_data);
         // Current pixel position inside the tile
         let mut local_idx = idx;
 
