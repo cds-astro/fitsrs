@@ -38,6 +38,10 @@ where
     }
 }
 
+/// Quantized value that `SUBTRACTIVE_DITHER_2` stores for pixels that are exactly
+/// zero; it decodes to `0.0` without de-quantization (`ZERO_VALUE` in CFITSIO).
+const ZERO_VALUE: i32 = -2147483646;
+
 #[derive(Debug)]
 pub struct F32Keywords {
     /// Idx column storing z_scale values for each tile
@@ -112,8 +116,7 @@ impl F64Keywords {
                 }
                 Quantiz::SubtractiveDither2(seq) => {
                     let ri = seq.next() as f64;
-                    // FIXME: i32::MIN is -2147483648 !
-                    if value == -2147483647 {
+                    if value == ZERO_VALUE {
                         0.0
                     } else {
                         (value as f64) - ri + 0.5
@@ -154,8 +157,7 @@ impl F32Keywords {
                 }
                 Quantiz::SubtractiveDither2(seq) => {
                     let ri = seq.next() as f64;
-                    // FIXME: i32::MIN is -2147483648 !
-                    if value == -2147483647 {
+                    if value == ZERO_VALUE {
                         0.0
                     } else {
                         (value as f64) - ri + 0.5
