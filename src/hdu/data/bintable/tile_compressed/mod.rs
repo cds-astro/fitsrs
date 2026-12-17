@@ -124,7 +124,7 @@ impl F64Keywords {
                 }
             };
 
-            (value * self.scale + self.zero) as f32
+            value.mul_add(self.scale, self.zero) as f32
         } else {
             f32::from_bits(value as u32)
         }
@@ -165,7 +165,7 @@ impl F32Keywords {
                 }
             };
 
-            (value * self.scale + self.zero) as f32
+            value.mul_add(self.scale, self.zero) as f32
         } else {
             f32::from_bits(value as u32)
         }
