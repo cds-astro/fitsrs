@@ -55,6 +55,9 @@ where
     buf: Vec<u8>,
     /// Number of bytes per pixel in `buf`
     bytepix: usize,
+    /// Largest number of bytes per pixel that a decompressed tile can hold: 8 for a float64
+    /// image, whose tiles hold IEEE values when they are not quantized, 4 otherwise
+    max_bytepix: usize,
 
     /// Current tile pointer
     desc: TileDesc<K>,
@@ -128,8 +131,8 @@ where
         // Some tiles found on the border of the image can be smaller
         let n_elems_max = z_tilen.iter().product::<usize>();
 
-        // A decompressed tile holds at most 4 bytes per pixel (see `decompress_tile`)
-        let num_bytes_max_tile = n_elems_max * std::mem::size_of::<u32>();
+        let max_bytepix = if config.z_bitpix == Bitpix::F64 { 8 } else { 4 };
+        let num_bytes_max_tile = n_elems_max * max_bytepix;
 
         let buf = vec![0_u8; num_bytes_max_tile];
 
@@ -140,6 +143,7 @@ where
         Self {
             buf,
             bytepix: 4,
+            max_bytepix,
             row_it: data.row_iter(),
 
             desc,
@@ -158,10 +162,11 @@ where
         }
     }
 
-    /// Integer value of the pixel `idx` of the decompressed tile.
-    fn tile_value(&self, idx: usize) -> i32 {
+    /// Integer value of the pixel `idx` of the decompressed tile. A pixel of 8 bytes is the
+    /// IEEE value of a float64 image, returned as its bits.
+    fn tile_value(&self, idx: usize) -> i64 {
         let (buf, bytepix) = (&self.buf, self.bytepix);
-        let mut be = [0_u8; 4];
+        let mut be = [0_u8; 8];
         match self.z_cmp_type {
             // Big-endian values
             ZCmpType::Gzip1 => be[..bytepix].copy_from_slice(&buf[idx * bytepix..][..bytepix]),
@@ -176,9 +181,9 @@ where
             ZCmpType::Rice { .. } => {
                 let b = &buf[idx * bytepix..];
                 return match bytepix {
-                    1 => b[0] as i32,
-                    2 => i16::from_ne_bytes([b[0], b[1]]) as i32,
-                    _ => i32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
+                    1 => b[0] as i64,
+                    2 => i16::from_ne_bytes([b[0], b[1]]) as i64,
+                    _ => i32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as i64,
                 };
             }
             // Not supported compression/bitpix results in parsing the binary table as normal and thus this part is not reachable
@@ -186,34 +191,41 @@ where
         }
         match bytepix {
             // 8-bit FITS integers are unsigned
-            1 => be[0] as i32,
-            2 => i16::from_be_bytes([be[0], be[1]]) as i32,
-            _ => i32::from_be_bytes(be),
+            1 => be[0] as i64,
+            2 => i16::from_be_bytes([be[0], be[1]]) as i64,
+            4 => i32::from_be_bytes([be[0], be[1], be[2], be[3]]) as i64,
+            _ => i64::from_be_bytes(be),
         }
     }
 }
 
 /// Decompress a tile of `num_pixels` pixels from `reader` into `buf` and return the number of
-/// bytes per pixel.
+/// bytes per pixel, which is at most `max_bytepix`.
 fn decompress_tile<R: Read>(
     reader: &mut R,
     z_cmp_type: ZCmpType,
     buf: &mut Vec<u8>,
     num_pixels: usize,
+    max_bytepix: usize,
 ) -> Result<usize, Error> {
     match z_cmp_type {
         ZCmpType::Gzip1 | ZCmpType::Gzip2 => {
             // As CFITSIO does, infer the number of bytes per pixel from the decompressed size:
             // tiles of 8- and 16-bit images hold 1 or 2 bytes per pixel (as CFITSIO and astropy
-            // write them) or 4 bytes (as older writers did).
+            // write them) or 4 bytes (as older writers did), and the IEEE values of a float64
+            // image that is not quantized take 8 bytes.
             buf.clear();
             GzDecoder::new(reader)
-                .take(4 * num_pixels as u64 + 1)
+                .take((max_bytepix * num_pixels) as u64 + 1)
                 .read_to_end(buf)?;
             match buf.len().checked_div(num_pixels) {
-                Some(bytepix @ (1 | 2 | 4)) if bytepix * num_pixels == buf.len() => Ok(bytepix),
+                Some(bytepix @ (1 | 2 | 4 | 8))
+                    if bytepix <= max_bytepix && bytepix * num_pixels == buf.len() =>
+                {
+                    Ok(bytepix)
+                }
                 _ => Err(Error::StaticError(
-                    "GZIP tile size is not 1, 2 or 4 bytes per pixel",
+                    "GZIP tile size is not 1, 2 or 4 bytes per pixel, or 8 for a float64 image",
                 )),
             }
         }
@@ -291,6 +303,7 @@ where
                         row_it,
                         z_cmp_type,
                         bytepix,
+                        max_bytepix,
                         ..
                     } = s;
                     // For GZIP2, the byte shuffling is undone in the next method
@@ -299,6 +312,7 @@ where
                         *z_cmp_type,
                         buf,
                         num_pixels as usize,
+                        *max_bytepix,
                     )?;
 
                     Ok(())
@@ -392,6 +406,7 @@ where
                         row_it,
                         z_cmp_type,
                         bytepix,
+                        max_bytepix,
                         ..
                     } = s;
                     // For GZIP2, the byte shuffling is undone in the next method
@@ -400,6 +415,7 @@ where
                         *z_cmp_type,
                         buf,
                         num_pixels as usize,
+                        *max_bytepix,
                     )?;
 
                     Ok(())
@@ -493,6 +509,7 @@ where
                         row_it,
                         z_cmp_type,
                         bytepix,
+                        max_bytepix,
                         ..
                     } = s;
                     // For GZIP2, the byte shuffling is undone in the next method
@@ -501,6 +518,7 @@ where
                         *z_cmp_type,
                         buf,
                         num_pixels as usize,
+                        *max_bytepix,
                     )?;
 
                     Ok(())
@@ -513,7 +531,7 @@ where
         // There is remaining pixels inside our buffer, we simply return the current one
         let idx = (self.desc.n_pixels - self.desc.remaining_pixels) as usize;
 
-        let value = self.tile_value(idx);
+        let value = self.tile_value(idx) as i32;
         // Current pixel position inside the tile
         let mut local_idx = idx;
 
@@ -646,6 +664,7 @@ where
                         row_it,
                         z_cmp_type,
                         bytepix,
+                        max_bytepix,
                         ..
                     } = s;
                     // For GZIP2, the byte shuffling is undone in the next method
@@ -654,6 +673,7 @@ where
                         *z_cmp_type,
                         buf,
                         num_pixels as usize,
+                        *max_bytepix,
                     )?;
 
                     Ok(())
@@ -666,7 +686,7 @@ where
         // There is remaining pixels inside our buffer, we simply return the current one
         let idx = (self.desc.n_pixels - self.desc.remaining_pixels) as usize;
 
-        let value = self.desc.keywords.unquantize(self.tile_value(idx));
+        let value = self.desc.keywords.unquantize(self.tile_value(idx) as i32);
         // Current pixel position inside the tile
         let mut local_idx = idx;
 
@@ -697,7 +717,7 @@ where
     R: Read + Seek + Debug,
 {
     // Return a vec of fields because to take into account the repeat count value for that field
-    type Item = (usize, f32);
+    type Item = (usize, f64);
 
     fn next(&mut self) -> Option<Self::Item> {
         // We first retrieve the whole row from the row data iterator
@@ -799,6 +819,8 @@ where
                         row_it,
                         z_cmp_type,
                         bytepix,
+                        max_bytepix,
+                        desc,
                         ..
                     } = s;
                     // For GZIP2, the byte shuffling is undone in the next method
@@ -807,7 +829,14 @@ where
                         *z_cmp_type,
                         buf,
                         num_pixels as usize,
+                        *max_bytepix,
                     )?;
+                    // Quantized tiles hold integers of at most 4 bytes, the others IEEE values
+                    if desc.keywords.quantiz.is_some() == (*bytepix == 8) {
+                        return Err(Error::StaticError(
+                            "Float64 tile must hold 8 bytes per pixel unless quantized, and at most 4 if quantized",
+                        ));
+                    }
 
                     Ok(())
                 },

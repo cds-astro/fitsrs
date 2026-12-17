@@ -91,43 +91,43 @@ pub struct F64Keywords {
 }
 
 impl F64Keywords {
-    /// Unquantize the integer decoded value to the real floating point value
-    fn unquantize(&mut self, value: i32) -> f32 {
+    /// Value of the pixel stored as `value` in the decompressed tile: the bits of an IEEE
+    /// float64 when the tile is not quantized, otherwise the quantized integer, which is
+    /// restored to the real floating point value
+    fn unquantize(&mut self, value: i64) -> f64 {
+        let Some(q) = &mut self.quantiz else {
+            return f64::from_bits(value as u64);
+        };
+        // Quantized tiles hold integers of at most 4 bytes
+        let value = value as i32;
+
         // map the NaN if value corresponds to BLANK
-        if let Some(z_blank) = self.z_blank {
-            if z_blank == value {
-                // Blank pixels use up a random value too.
-                if let Some(Quantiz::SubtractiveDither1(seq) | Quantiz::SubtractiveDither2(seq)) =
-                    &mut self.quantiz
-                {
-                    seq.next();
-                }
-                return f32::NAN;
+        if self.z_blank == Some(value) {
+            // Blank pixels use up a random value too.
+            if let Quantiz::SubtractiveDither1(seq) | Quantiz::SubtractiveDither2(seq) = q {
+                seq.next();
             }
+            return f64::NAN;
         }
 
-        if let Some(q) = &mut self.quantiz {
-            let value = match q {
-                Quantiz::NoDither => value as f64,
-                Quantiz::SubtractiveDither1(seq) => {
-                    let ri = seq.next() as f64;
+        let value = match q {
+            Quantiz::NoDither => value as f64,
+            Quantiz::SubtractiveDither1(seq) => {
+                let ri = seq.next() as f64;
 
+                (value as f64) - ri + 0.5
+            }
+            Quantiz::SubtractiveDither2(seq) => {
+                let ri = seq.next() as f64;
+                if value == ZERO_VALUE {
+                    return 0.0;
+                } else {
                     (value as f64) - ri + 0.5
                 }
-                Quantiz::SubtractiveDither2(seq) => {
-                    let ri = seq.next() as f64;
-                    if value == ZERO_VALUE {
-                        return 0.0;
-                    } else {
-                        (value as f64) - ri + 0.5
-                    }
-                }
-            };
+            }
+        };
 
-            value.mul_add(self.scale, self.zero) as f32
-        } else {
-            f32::from_bits(value as u32)
-        }
+        value.mul_add(self.scale, self.zero)
     }
 }
 
@@ -829,6 +829,165 @@ mod tests {
             } else {
                 assert!((g - e).abs() < 1e-4, "pixel {}: {} != {}", k, g, e);
             }
+        }
+    }
+
+    /// 8 x 8 float64 image 1e8 + 0.001 * k for k = 0..63, quantized with RICE_1 +
+    /// SUBTRACTIVE_DITHER_1, ZDITHER0 = 17, a step of 0.001 and one tile per row, written
+    /// by astropy. Every tile is in `COMPRESSED_DATA`. Pixels must keep the precision of
+    /// float64 (float32 is 8 apart at 1e8); the expected pixels are what astropy decodes:
+    ///
+    /// ```python
+    /// img = 1e8 + 0.001 * np.arange(64).reshape(8, 8)
+    /// hdu = fits.CompImageHDU(img, compression_type="RICE_1", tile_shape=(1, 8),
+    ///                         quantize_level=-0.001, quantize_method=1, dither_seed=17)
+    /// fits.HDUList([fits.PrimaryHDU(), hdu]).writeto("rice_f64_dither1.fits")
+    /// ```
+    #[test]
+    fn test_f64_subtractive_dither_1() {
+        let bytes = include_bytes!("test_data/rice_f64_dither1.fits");
+        let expected: [f64; 64] = [
+            99999999.99985708,
+            100000000.00096561,
+            100000000.00216664,
+            100000000.00287516,
+            100000000.00399098,
+            100000000.00457312,
+            100000000.00556867,
+            100000000.00673097,
+            100000000.00778626,
+            100000000.00871214,
+            100000000.01002595,
+            100000000.01119787,
+            100000000.01156604,
+            100000000.01256561,
+            100000000.01431021,
+            100000000.0148614,
+            100000000.01573895,
+            100000000.01664452,
+            100000000.01842734,
+            100000000.01948906,
+            100000000.01978266,
+            100000000.02129354,
+            100000000.02161217,
+            100000000.02280559,
+            100000000.02419744,
+            100000000.02450883,
+            100000000.02591668,
+            100000000.02661227,
+            100000000.0284885,
+            100000000.02925387,
+            100000000.02987957,
+            100000000.03099787,
+            100000000.03214148,
+            100000000.03283088,
+            100000000.03366819,
+            100000000.03536835,
+            100000000.03580487,
+            100000000.03651516,
+            100000000.03837565,
+            100000000.03852928,
+            100000000.0395163,
+            100000000.04052414,
+            100000000.04230016,
+            100000000.04278421,
+            100000000.04430474,
+            100000000.04492335,
+            100000000.04578447,
+            100000000.04672776,
+            100000000.0480113,
+            100000000.04914327,
+            100000000.0500255,
+            100000000.05061018,
+            100000000.0515489,
+            100000000.05345014,
+            100000000.05354866,
+            100000000.05549195,
+            100000000.05579305,
+            100000000.05698128,
+            100000000.0575794,
+            100000000.05912833,
+            100000000.06003533,
+            100000000.06113122,
+            100000000.06169793,
+            100000000.06323883,
+        ];
+        let mut fits = Fits::from_reader(Cursor::new(&bytes[..]));
+        let mut got = vec![f64::NAN; 64];
+        while let Some(Ok(hdu)) = fits.next() {
+            if let HDU::XBinaryTable(hdu) = hdu {
+                if let BinaryTableData::TileCompressed(Pixels::F64(it)) = fits.get_data(&hdu) {
+                    for (k, v) in it {
+                        got[k] = v;
+                    }
+                }
+            }
+        }
+        // Decoders compute ZZERO + ZSCALE * q, about 1e8 here, and can round it differently
+        // depending on whether they fuse the multiply-add: by one float64 step, 1.5e-8
+        let tolerance = 3e-8;
+        for (k, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!((g - e).abs() < tolerance, "pixel {}: {} != {}", k, g, e);
+        }
+    }
+
+    /// 8 x 8 float images compressed losslessly (`quantize_level=0.0`) by astropy, with
+    /// tiles of 3 rows (the last tile has 2 rows). The tables have no `ZSCALE` or `ZZERO`
+    /// column, so the tiles hold IEEE values, which must decode bit for bit:
+    ///
+    /// ```python
+    /// k = np.arange(64).reshape(8, 8)
+    /// f64 = 1e8 + 0.001 * k
+    /// f32 = (1e3 + 0.001 * k).astype(np.float32)
+    /// for a in (f64, f32):
+    ///     a.flat[3], a.flat[10], a.flat[20], a.flat[40] = np.nan, -0.0, np.inf, -np.inf
+    /// for img, name, ctype in [(f64, "f64", "GZIP_1"), (f64, "f64", "GZIP_2"), (f32, "f32", "GZIP_2")]:
+    ///     hdu = fits.CompImageHDU(img, compression_type=ctype, tile_shape=(3, 8), quantize_level=0.0)
+    ///     fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(f"{ctype.lower()}_{name}_lossless.fits")
+    /// ```
+    #[test_case(include_bytes!("test_data/gzip_1_f64_lossless.fits"))]
+    #[test_case(include_bytes!("test_data/gzip_2_f64_lossless.fits"))]
+    #[test_case(include_bytes!("test_data/gzip_2_f32_lossless.fits"))]
+    fn test_lossless_floats(bytes: &[u8]) {
+        let expected_f64 = |k: usize| match k {
+            3 => f64::from_bits(0x7ff8_0000_0000_0000),
+            10 => -0.0,
+            20 => f64::INFINITY,
+            40 => f64::NEG_INFINITY,
+            _ => 1e8 + 0.001 * k as f64,
+        };
+        let expected_f32 = |k: usize| match k {
+            3 => f32::from_bits(0x7fc0_0000),
+            10 => -0.0,
+            20 => f32::INFINITY,
+            40 => f32::NEG_INFINITY,
+            _ => (1e3 + 0.001 * k as f64) as f32,
+        };
+        let mut fits = Fits::from_reader(Cursor::new(bytes));
+        let mut values = vec![];
+        while let Some(Ok(hdu)) = fits.next() {
+            if let HDU::XBinaryTable(hdu) = hdu {
+                match fits.get_data(&hdu) {
+                    BinaryTableData::TileCompressed(Pixels::F64(it)) => {
+                        values.extend(it.map(|(k, v)| (k, expected_f64(k).to_bits(), v.to_bits())))
+                    }
+                    BinaryTableData::TileCompressed(Pixels::F32(it)) => {
+                        values.extend(it.map(|(k, v)| {
+                            (k, expected_f32(k).to_bits() as u64, v.to_bits() as u64)
+                        }))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        values.sort_unstable();
+        assert!(
+            values.iter().map(|v| v.0).eq(0..64),
+            "{} pixels decoded",
+            values.len()
+        );
+        for (k, expected, value) in values {
+            assert_eq!(value, expected, "pixel {k}: {value:#x} != {expected:#x}");
         }
     }
 
