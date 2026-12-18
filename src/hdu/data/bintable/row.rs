@@ -13,7 +13,8 @@ pub struct TableRowData<R> {
 
 impl<R> TableRowData<R> {
     pub fn new(data: TableData<R>) -> Self {
-        Self { data, idx_row: 0 }
+        let idx_row = data.row_idx;
+        Self { data, idx_row }
     }
 
     pub fn get_ctx(&self) -> &BinTable {
@@ -46,7 +47,14 @@ where
     type Item = Box<[DataValue]>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.idx_row >= self.data.get_ctx().get_num_rows() {
+            return None;
+        }
         let mut row_data = vec![];
+        if !self.data.has_selected_values() {
+            // An empty projection still has the table's row count.
+            self.data.row_idx += 1;
+        }
 
         while self.data.row_idx == self.idx_row {
             row_data.push(self.data.next()?);

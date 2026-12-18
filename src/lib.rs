@@ -590,3 +590,240 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod binary_table_regressions {
+    use super::*;
+    use crate::hdu::data::bintable::{ColumnId, DataValue};
+    use std::io::Cursor;
+
+    fn with_table<T>(
+        cards: &[&str],
+        data: &[u8],
+        read: impl FnOnce(crate::hdu::data::bintable::TableData<&mut Cursor<Vec<u8>>>) -> T,
+    ) -> T {
+        fn header(cards: &[&str]) -> Vec<u8> {
+            let mut block: String = cards.iter().map(|card| format!("{card:<80}")).collect();
+            block.push_str(&format!("{:<80}", "END"));
+            block.push_str(&" ".repeat(2880 - block.len()));
+            block.into_bytes()
+        }
+
+        let mut bytes = header(&[
+            "SIMPLE  =                    T",
+            "BITPIX  =                    8",
+            "NAXIS   =                    0",
+            "EXTEND  =                    T",
+        ]);
+        bytes.extend(header(cards));
+        bytes.extend_from_slice(data);
+        bytes.resize(3 * 2880, 0);
+        let mut fits = Fits::from_reader(Cursor::new(bytes));
+        assert!(matches!(fits.next().unwrap().unwrap(), HDU::Primary(_)));
+        let HDU::XBinaryTable(table) = fits.next().unwrap().unwrap() else {
+            panic!("expected a binary table");
+        };
+        read(fits.get_data(&table).table_data())
+    }
+
+    fn read_table(cards: &[&str], data: &[u8]) -> Vec<DataValue> {
+        with_table(cards, data, |table| table.collect())
+    }
+
+    #[test_case::test_case(0)]
+    #[test_case::test_case(1)]
+    #[test_case::test_case(2)]
+    fn empty_bit_fields_keep_rows_and_column_indices(empty: usize) {
+        let mut forms = ["J", "J", "J"];
+        forms[empty] = "0X";
+        let indices: Vec<_> = (0..3).filter(|&idx| idx != empty).collect();
+        let data: Vec<_> = [17i32, 18, 42, 43]
+            .iter()
+            .copied()
+            .flat_map(i32::to_be_bytes)
+            .collect();
+        let forms: Vec<_> = forms
+            .iter()
+            .enumerate()
+            .map(|(idx, form)| format!("TFORM{}  = '{form}'", idx + 1))
+            .collect();
+        let cards = [
+            "XTENSION= 'BINTABLE'",
+            "BITPIX  =                    8",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    8",
+            "NAXIS2  =                    2",
+            "PCOUNT  =                    0",
+            "GCOUNT  =                    1",
+            "TFIELDS =                    3",
+            &forms[0],
+            &forms[1],
+            &forms[2],
+        ];
+        let integers = |values: &[DataValue]| {
+            values
+                .iter()
+                .map(|value| match value {
+                    DataValue::Integer {
+                        value,
+                        column: ColumnId::Index(column),
+                        idx: 0,
+                    } => (*column, *value),
+                    other => panic!("unexpected value {:?}", other),
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![
+            vec![(indices[0], 17), (indices[1], 18)],
+            vec![(indices[0], 42), (indices[1], 43)],
+        ];
+        assert_eq!(integers(&read_table(&cards, &data)), expected.concat());
+
+        with_table(&cards, &data, |table| {
+            assert_eq!(
+                table
+                    .row_iter()
+                    .map(|row| integers(&row))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        });
+        with_table(&cards, &data, |mut table| {
+            table.select_fields(&[ColumnId::Index(empty), ColumnId::Index(indices[1])]);
+            assert_eq!(
+                integers(&table.collect::<Vec<_>>()),
+                vec![(indices[1], 18), (indices[1], 43)]
+            );
+        });
+        with_table(&cards, &data, |mut table| {
+            table.select_fields(&[ColumnId::Index(empty), ColumnId::Index(indices[1])]);
+            table.seek_to_row(1).unwrap();
+            let rows = table
+                .row_iter()
+                .map(|row| integers(&row))
+                .collect::<Vec<_>>();
+            assert_eq!(rows, vec![vec![(indices[1], 43)]]);
+        });
+        for selection in [&[][..], &[ColumnId::Index(empty)][..]] {
+            with_table(&cards, &data, |mut table| {
+                assert!(table.select_fields(selection).next().is_none());
+                let rows = table.row_iter().collect::<Vec<_>>();
+                assert_eq!(rows.len(), 2);
+                assert!(rows.iter().all(|row| row.is_empty()));
+            });
+        }
+    }
+
+    #[test]
+    fn zero_width_rows_are_preserved() {
+        with_table(
+            &[
+                "XTENSION= 'BINTABLE'",
+                "BITPIX  =                    8",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    0",
+                "NAXIS2  =                    2",
+                "PCOUNT  =                    0",
+                "GCOUNT  =                    1",
+                "TFIELDS =                    1",
+                "TFORM1  = '0X'",
+            ],
+            &[],
+            |mut table| {
+                assert!(table.next().is_none());
+                let rows = table.row_iter().collect::<Vec<_>>();
+                assert_eq!(rows.len(), 2);
+                assert!(rows.iter().all(|row| row.is_empty()));
+            },
+        );
+    }
+
+    #[test_case::test_case("13X")]
+    #[test_case::test_case("16X")]
+    fn read_bit_fields_before_integer_columns(tform: &str) {
+        let form = format!("TFORM1  = '{tform}'");
+        let values = read_table(
+            &[
+                "XTENSION= 'BINTABLE'",
+                "BITPIX  =                    8",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    6",
+                "NAXIS2  =                    2",
+                "PCOUNT  =                    0",
+                "GCOUNT  =                    1",
+                "TFIELDS =                    2",
+                &form,
+                "TFORM2  = 'J'",
+            ],
+            &[0xA1, 0xD0, 0, 0, 0, 17, 0xB2, 0xE0, 0, 0, 0, 42],
+        );
+
+        assert_eq!(values.len(), 6, "{values:?}");
+        for (row, (first, second, integer)) in values
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip([(0xA1, 0xD0, 17), (0xB2, 0xE0, 42)])
+        {
+            for (index, expected) in [first, second].iter().enumerate() {
+                assert!(
+                    matches!(
+                        row[index],
+                        DataValue::BitArray { byte, idx, column: ColumnId::Index(0) }
+                            if byte == *expected && idx == index
+                    ),
+                    "{:?}",
+                    row[index]
+                );
+            }
+            assert!(
+                matches!(
+                    row[2],
+                    DataValue::Integer { value, column: ColumnId::Index(1), idx: 0 }
+                        if value == integer
+                ),
+                "{:?}",
+                row[2]
+            );
+        }
+    }
+
+    #[test]
+    fn read_logical_heap_values() {
+        let values = read_table(
+            &[
+                "XTENSION= 'BINTABLE'",
+                "BITPIX  =                    8",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    8",
+                "NAXIS2  =                    1",
+                "PCOUNT  =                    3",
+                "GCOUNT  =                    1",
+                "TFIELDS =                    1",
+                "TFORM1  = '1PL(3)'",
+            ],
+            &[0, 0, 0, 3, 0, 0, 0, 0, b'T', b'F', 0],
+        );
+
+        assert!(
+            matches!(
+                values.as_slice(),
+                [
+                    DataValue::Logical {
+                        value: true,
+                        idx: 0,
+                        column: ColumnId::Index(0)
+                    },
+                    DataValue::Logical {
+                        value: false,
+                        idx: 1,
+                        column: ColumnId::Index(0)
+                    },
+                    DataValue::Null,
+                ],
+            ),
+            "{:?}",
+            values
+        );
+    }
+}

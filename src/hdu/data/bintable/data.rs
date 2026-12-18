@@ -210,7 +210,10 @@ impl<R> TableData<R> {
             })
             .collect();
 
-        let cols_idx = (0..(ctx.tforms.len())).collect();
+        // Zero-width fields occupy a column index but contribute no values.
+        let cols_idx = (0..ctx.tforms.len())
+            .filter(|&idx| ctx.tforms[idx].num_bytes_field() != 0)
+            .collect();
 
         let col_idx = 0;
         let item_idx = 0;
@@ -246,12 +249,16 @@ impl<R> TableData<R> {
         &self.ctx
     }
 
+    pub(crate) fn has_selected_values(&self) -> bool {
+        !self.cols_idx.is_empty()
+    }
+
     pub(crate) fn get_reader(&mut self) -> &mut R {
         &mut self.reader
     }
 
     /// Select fields to look, by default when not calling this method,
-    /// all field values are returned
+    /// all field values are returned. Empty fields contribute no values.
     pub fn select_fields(&mut self, cols: &[ColumnId]) -> &mut Self {
         self.cols_idx = cols
             .iter()
@@ -278,6 +285,9 @@ impl<R> TableData<R> {
             }
         ).collect();
 
+        let tforms = &self.ctx.tforms;
+        self.cols_idx
+            .retain(|&idx| tforms[idx].num_bytes_field() != 0);
         self.cols_idx.sort_unstable();
 
         // We must go to the first column at this point
@@ -348,7 +358,7 @@ where
                 // go to the beginning of the idx-th row
                 (idx as i64) * (self.ctx.naxis1 as i64)
                 // go to the first column of that row
-                + (self.col_byte_offsets[self.cols_idx[0]] as i64);
+                + self.cols_idx.first().map_or(0, |&col| self.col_byte_offsets[col] as i64);
 
             // Offset for moving from the current position to the new row position
             let off =
@@ -358,6 +368,7 @@ where
             self.reader.seek_relative(off)?;
 
             self.byte_offset = new_byte_offset as usize;
+            self.seek_to_first_col = false;
 
             Ok(())
         }
@@ -453,19 +464,10 @@ where
     type Item = DataValue;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // First get the column index in the main data table where the reader is
-        let col_idx = self.cols_idx[self.col_idx];
-
-        // a select fields has been done, we must offset to the first col
         if self.seek_to_first_col {
-            self.seek_to_first_col = false;
-
-            let off = self.col_byte_offsets[col_idx] as i64;
-            // seek to the next col location
-            self.reader.seek_relative(off).ok()?;
-            // update the byte offset as well
-            self.byte_offset += off as usize;
+            self.seek_to_row(self.row_idx).ok()?;
         }
+        let col_idx = *self.cols_idx.get(self.col_idx)?;
 
         match &mut self.state {
             DataReaderState::HEAP {
@@ -484,12 +486,16 @@ where
 
                 let value = match ty {
                     VariableArrayTy::L => {
-                        let value = self.reader.read_u8().ok()? != 0;
+                        let byte = self.reader.read_u8().ok()?;
                         *num_bytes_to_read -= L::BYTES_SIZE as u64;
-                        DataValue::Logical {
-                            value,
-                            column: ColumnId::Index(col_idx),
-                            idx,
+                        if byte == 0 {
+                            DataValue::Null
+                        } else {
+                            DataValue::Logical {
+                                value: byte == b'T',
+                                column: ColumnId::Index(col_idx),
+                                idx,
+                            }
                         }
                     }
                     VariableArrayTy::X => {
@@ -638,14 +644,14 @@ where
                             self.byte_offset += X::BYTES_SIZE;
 
                             self.item_idx += 1;
-                            if self.item_idx == (*repeat_count / 8) + 1 {
+                            if self.item_idx == repeat_count.div_ceil(8) {
                                 self.seek_to_next_col().ok()?;
                             }
 
                             Some(DataValue::BitArray {
                                 byte,
                                 column: ColumnId::Index(col_idx),
-                                idx: self.item_idx, // the idx of the byte in the array
+                                idx,
                             }) // Determine the count idx inside the field
                         }
                         // Unsigned byte
